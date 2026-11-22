@@ -1,0 +1,315 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { exec, theme, checking, notify } from "herdr";
+import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, discoverArgs, projectsArgs, parseProjects, openArgs, classifyError, OPEN } from "./jira.js";
+import { loadConfig, saveConfig, addProject, removeProject, toggleStatus } from "./config.js";
+
+const SPRINT_KEY = "sprintSupported";
+const cacheKey = (project) => `cache:${project}`;
+const sprintsKey = (project) => `sprints:${project}`;
+const statusesKey = (project) => `statuses:${project}`;
+const PROJECTS_KEY = "projects:list";
+const REFRESH_CHOICES = [[0, "Désactivé"], [5, "5 min"], [15, "15 min"]];
+
+export default class Jira extends View {
+  init(_props, cx) {
+    this.config = loadConfig(localStorage);
+    this.sprintSupported = localStorage.getItem(SPRINT_KEY) !== "false";
+    this.status = "idle"; // idle | loading | ok | auth | missing | error
+    this.error = "";
+    this.tickets = this.readCache(this.config.selected);
+    this.busy = false;
+    this.again = false;
+    this.fetchedAt = 0;
+    // Views with different props get separate storage: open this mod with no props.
+    this.view = "list"; // list | settings
+    this.menu = null; // null | "project" | "sprint"
+    this.knownSprints = this.readSprints(this.config.selected);
+    this.knownStatuses = this.readStatuses(this.config.selected);
+    // Projects Jira says the user can see, for the settings: the last list is shown while a new one loads.
+    try { this.available = JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? "[]"); } catch { this.available = []; }
+    this.availableState = "idle"; // idle | loading | ok | error
+    this.availableError = "";
+    this.discovered = null; // the project whose statuses were looked up this session
+    this.handle = cx.focus_handle();
+    this.keyInput = InputState.new({ placeholder: "Clé du projet (ex. ABC)" });
+    this.labelsInput = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
+    this.keyInput.on("submit", (_e, cx) => this.add(cx));
+    this.labelsInput.on("submit", (_e, cx) => this.add(cx));
+    // One cheap check a minute; the request only goes out when the setting says so.
+    cx.timer.every(60000, (cx) => {
+      const m = this.config.refreshMinutes;
+      if (m > 0 && Date.now() - this.fetchedAt >= m * 60000) this.fetch(cx);
+    });
+    if (this.config.selected && !checking()) this.fetch(cx);
+  }
+
+  readSprints(project) {
+    if (!project) return [];
+    try { return JSON.parse(localStorage.getItem(sprintsKey(project)) ?? "[]"); } catch { return []; }
+  }
+
+  loadProjects(cx) {
+    if (this.availableState === "loading") return;
+    this.availableState = "loading";
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("acli", projectsArgs(), { timeout: 60000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        this.available = parseProjects(r.stdout);
+        localStorage.setItem(PROJECTS_KEY, JSON.stringify(this.available));
+        this.availableState = "ok";
+      } catch (e) {
+        this.availableState = "error";
+        this.availableError = classifyError(e?.message) === "auth" ? "acli n'est pas authentifié : lance acli jira auth login" : String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  // Opens the ticket's page in the browser (acli does it, on the right site).
+  openTicket(key, cx) {
+    const args = openArgs(key);
+    if (!args) return;
+    cx.spawn(async () => {
+      try {
+        const r = await exec("acli", args, { timeout: 20000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+      } catch (e) {
+        notify({ title: `Impossible d'ouvrir ${key}`, body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  readStatuses(project) {
+    if (!project) return [];
+    try { return JSON.parse(localStorage.getItem(statusesKey(project)) ?? "[]").filter((s) => s?.id); } catch { return []; }
+  }
+
+  addStatuses(project, found) {
+    if (this.config.selected !== project) return;
+    const merged = mergeStatuses(this.knownStatuses, found);
+    if (JSON.stringify(merged) === JSON.stringify(this.knownStatuses)) return;
+    this.knownStatuses = merged;
+    localStorage.setItem(statusesKey(project), JSON.stringify(merged));
+  }
+
+  // acli can't list a workflow: read the statuses off the project's tickets, once per project and session.
+  discover(project, cx) {
+    if (this.discovered === project) return;
+    this.discovered = project;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("acli", discoverArgs(project), { timeout: 60000 });
+        if (r.code === 0) this.addStatuses(project, statusList(parseTickets(r.stdout)));
+        else this.discovered = null;
+      } catch { this.discovered = null; }
+      cx.notify();
+    });
+  }
+
+  // A change to the config: save it, show that project's cached list, ask Jira again.
+  update(config, cx, keepMenu = false) {
+    const projectChanged = config.selected !== this.config.selected;
+    this.config = config;
+    saveConfig(localStorage, config);
+    if (projectChanged) {
+      this.tickets = this.readCache(config.selected);
+      this.knownSprints = this.readSprints(config.selected);
+      this.knownStatuses = this.readStatuses(config.selected);
+      this.status = "idle";
+    }
+    if (!keepMenu) this.menu = null;
+    this.fetch(cx);
+    cx.notify();
+  }
+
+  add(cx) {
+    const labels = this.labelsInput.value().split(",");
+    const next = addProject(this.config, this.keyInput.value(), labels);
+    if (next === this.config) return;
+    this.keyInput.set_value("");
+    this.labelsInput.set_value("");
+    this.update(next, cx);
+  }
+
+  readCache(project) {
+    if (!project) return [];
+    try { return JSON.parse(localStorage.getItem(cacheKey(project)) ?? "[]"); } catch { return []; }
+  }
+
+  filters() {
+    const p = this.config.projects.find((x) => x.key === this.config.selected);
+    if (!p) return null;
+    return { project: p.key, labels: p.labels, statuses: this.config.statuses, sprint: this.config.sprint, mine: this.config.mine };
+  }
+
+  // One request at a time. A site without the sprint field is retried once without it.
+  fetch(cx) {
+    if (!this.filters()) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    this.status = "loading";
+    this.fetchedAt = Date.now(); // also after a failure: the timer must not hammer a broken acli
+    const project = this.config.selected;
+    cx.spawn(async (cx) => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const r = await exec("acli", searchArgs(this.filters(), this.sprintSupported), { timeout: 60000 });
+          if (r.code === 0) {
+            const tickets = parseTickets(r.stdout);
+            localStorage.setItem(cacheKey(project), JSON.stringify(tickets));
+            // The user may have switched project while this ran: the refetch queued by `again` shows theirs.
+            if (this.config.selected === project) {
+              this.tickets = tickets;
+              const seen = [...new Set([...this.knownSprints, ...sprintNames(tickets)])];
+              if (seen.length !== this.knownSprints.length) {
+                this.knownSprints = seen;
+                localStorage.setItem(sprintsKey(project), JSON.stringify(seen));
+              }
+              this.status = "ok";
+              this.addStatuses(project, statusList(tickets));
+              this.discover(project, cx);
+            }
+            return;
+          }
+          const text = r.stderr || r.stdout;
+          const kind = classifyError(text);
+          if (kind === "no-sprint" && this.sprintSupported) {
+            this.sprintSupported = false;
+            localStorage.setItem(SPRINT_KEY, "false");
+            continue;
+          }
+          this.status = kind === "auth" ? "auth" : "error";
+          this.error = text.trim();
+          return;
+        }
+      } catch (e) {
+        // exec rejects when acli can't start; a bad JSON body lands here too.
+        this.status = e instanceof SyntaxError || e?.message === "unexpected acli output" ? "error" : "missing";
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        if (this.again) { this.again = false; this.fetch(cx); }
+        cx.notify();
+      }
+    });
+  }
+
+  message(t, title, detail) {
+    return v_flex().p(14).gap(6).child(div().text_color(t.foreground).child(title)).when(Boolean(detail), (e) => e.child(div().text_size(12).text_color(t.muted).child(detail)));
+  }
+
+  row(tk, t) {
+    const color = tk.statusCategory === "done" ? t.done : tk.statusCategory === "indeterminate" ? t.working : t.idle;
+    return v_flex().id(`tk-${tk.key}`).flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).hover((s) => s.bg(t.hover))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_none().text_size(12).text_color(t.dim).child(tk.key))
+        .child(div().flex_1().min_w(0).truncate().child(tk.summary))
+        .child(div().flex_none().px(6).py(1).rounded(4).border_1().border_color(color).text_size(11).text_color(color).child(tk.status))
+        .child(div().id(`open-${tk.key}`).flex_none().size(22).flex().items_center().justify_center().rounded(5).cursor_pointer()
+          .text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip("Ouvrir dans Jira")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openTicket(tk.key, cx); })
+          .child(svg("mods/jira/open.svg").size(14))))
+      .child(h_flex().gap(8).text_size(11).text_color(t.dim)
+        .child(div().child(tk.assignee ?? "Non assigné"))
+        .children(tk.labels.map((l) => div().px(5).rounded(4).bg(t.raised).child(l))));
+  }
+
+  body(t) {
+    if (!this.config.projects.length) return this.message(t, "Aucun projet Jira configuré", "Ouvre les réglages pour ajouter un projet.");
+    if (this.status === "auth") return this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login");
+    if (this.status === "missing") return this.message(t, "acli est introuvable", this.error);
+    if (this.status === "error") return this.message(t, "Erreur Jira", this.error);
+    if (this.status === "loading" && !this.tickets.length) return this.message(t, "Chargement…");
+    if (!this.tickets.length) return this.message(t, "Aucun ticket");
+    return div().id("jira-list").flex_1().min_h(0).overflow_y_scrollbar().child(v_flex().children(this.tickets.map((tk) => this.row(tk, t))));
+  }
+
+  button(id, label, t, onClick, on = false) {
+    return div().id(id).flex_none().h(26).px(9).flex().items_center().rounded(6).text_size(12).cursor_pointer()
+      .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.raised).text_color(on ? t.foreground : t.muted)
+      .hover((s) => s.bg(t.hover)).on_click(onClick).child(label);
+  }
+
+  // multi: `current` is a list; picking toggles and keeps the menu open.
+  dropdown(id, label, options, current, t, onPick, multi = false) {
+    const open = this.menu === id;
+    const chosen = (value) => (multi ? current.includes(value) : value === current);
+    return v_flex().id(`dd-box-${id}`).gap(3).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(this.button(`dd-${id}`, `${label} ▾`, t, (_e, cx) => { this.menu = open ? null : id; if (!open) this.handle.focus(); cx.notify(); }, open))
+      .when(open, (e) => e.child(v_flex().p(3).gap(1).rounded(6).border_1().border_color(t.border).bg(t.popover).children(options.map(([value, text]) =>
+        div().id(`${id}-${value ?? "none"}`).px(8).py(4).rounded(4).text_size(12).cursor_pointer()
+          .bg(chosen(value) ? t.selected : t.popover).hover((s) => s.bg(t.hover)).truncate()
+          .on_click((_e, cx) => onPick(value, cx)).child(multi && chosen(value) ? `✓ ${text}` : text)))));
+  }
+
+  filterBar(t) {
+    const c = this.config;
+    const sprintOptions = [["@active", "Sprint actif"], [null, "Tous les sprints"], ...this.knownSprints.map((n) => [n, n])];
+    const sprintLabel = (sprintOptions.find(([v]) => v === c.sprint) ?? [0, c.sprint])[1];
+    const nameOf = (id) => (id === OPEN ? "Tous sauf terminés" : this.knownStatuses.find((x) => x.id === id)?.name ?? id);
+    const statusOptions = [[OPEN, "Tous sauf terminés"], ...this.knownStatuses.map((x) => [x.id, x.name]), ...c.statuses.filter((id) => id !== OPEN && !this.knownStatuses.some((x) => x.id === id)).map((id) => [id, id])];
+    const statusLabel = c.statuses.length === 0 ? "Tous les statuts" : c.statuses.length === 1 ? nameOf(c.statuses[0]) : `${c.statuses.length} statuts`;
+    return h_flex().flex_none().px(12).py(8).gap(8).items_start().flex_wrap().border_b(1).border_color(t.border)
+      .child(this.dropdown("project", c.selected ?? "Projet", c.projects.map((p) => [p.key, p.key]), c.selected, t, (key, cx) => this.update({ ...c, selected: key, sprint: "@active", statuses: [] }, cx)))
+      .when(this.sprintSupported, (e) => e.child(this.dropdown("sprint", sprintLabel, sprintOptions, c.sprint, t, (v, cx) => this.update({ ...c, sprint: v }, cx))))
+      .child(this.dropdown("status", statusLabel, statusOptions, c.statuses, t, (id, cx) => this.update(toggleStatus(c, id), cx, id !== OPEN), true))
+      .child(this.button("mine", c.mine ? "Mes tickets" : "Tous les tickets", t, (_e, cx) => this.update({ ...c, mine: !c.mine }, cx), c.mine));
+  }
+
+  // The projects found in Jira that aren't followed yet: one click adds one.
+  availableProjects(t) {
+    const c = this.config;
+    const followed = new Set(c.projects.map((p) => p.key));
+    const left = this.available.filter((p) => !followed.has(p.key));
+    return v_flex().gap(6).pt(6)
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().text_size(11).text_color(t.dim).child("Projets disponibles dans Jira"))
+        .child(this.button("projects-reload", this.availableState === "loading" ? "…" : "Actualiser", t, (_e, cx) => this.loadProjects(cx))))
+      .when(this.availableState === "error", (e) => e.child(div().text_size(12).text_color(t.blocked).child(this.availableError)))
+      .children(left.map((p) => h_flex().id(`avail-${p.key}`).gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised).cursor_pointer()
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.update(addProject(c, p.key, []), cx))
+        .child(div().font_semibold().child(p.key))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.name))
+        .child(div().text_size(12).text_color(t.accent).child("Ajouter"))))
+      .when(left.length === 0 && this.availableState === "ok", (e) => e.child(div().text_size(12).text_color(t.muted).child("Tous les projets sont déjà suivis.")));
+  }
+
+  settings(t) {
+    const c = this.config;
+    const field = (input) => div().h(32).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).bg(t.background).child(Input.new(input).h_full().flex_1().text_size(12).text_color(t.foreground));
+    return v_flex().id("jira-settings").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10)
+      .child(div().text_size(11).text_color(t.dim).child("Projets suivis"))
+      .children(c.projects.map((p) => h_flex().gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised)
+        .child(div().font_semibold().child(p.key))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.labels.length ? p.labels.join(", ") : "aucun libellé"))
+        .child(this.button(`rm-${p.key}`, "Retirer", t, (_e, cx) => this.update(removeProject(c, p.key), cx)))))
+      .when(!c.projects.length, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet.")))
+      .child(this.availableProjects(t))
+      .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
+      .child(field(this.keyInput)).child(field(this.labelsInput))
+      .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)))
+      .child(div().pt(6).text_size(11).text_color(t.dim).child("Rafraîchissement automatique"))
+      .child(h_flex().gap(6).children(REFRESH_CHOICES.map(([m, text]) =>
+        this.button(`refresh-${m}`, text, t, (_e, cx) => this.update({ ...c, refreshMinutes: m }, cx), c.refreshMinutes === m))));
+  }
+
+  render() {
+    const t = theme();
+    const settings = this.view === "settings";
+    const c = this.config;
+    return v_flex().id("jira").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .on_mouse_down("left", (_e, cx) => { if (this.menu) { this.menu = null; cx.notify(); } })
+      .on_key_down((e, cx) => { if (e.key === "escape" && this.menu) { this.menu = null; cx.stop_propagation(); cx.notify(); } })
+      .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().child(settings ? "Jira · Réglages" : "Jira"))
+        .child(div().flex_1())
+        .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
+        .when(!settings && Boolean(c.selected), (e) => e.child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
+        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
+      .when(!settings && c.projects.length > 0, (e) => e.child(this.filterBar(t)))
+      .child(settings ? this.settings(t) : this.body(t));
+  }
+}
