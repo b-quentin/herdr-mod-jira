@@ -113,7 +113,7 @@ export function openArgs(key) {
 // The whole sheet of one ticket (the list only asks for a few fields).
 export function detailArgs(key, sprintSupported) {
   if (!openArgs(key)) return null;
-  const fields = ["summary", "status", "issuetype", "assignee", "reporter", "priority", "labels", "created", "updated", "description", ...(sprintSupported ? ["sprint"] : [])];
+  const fields = ["summary", "status", "issuetype", "assignee", "reporter", "priority", "labels", "created", "updated", "description", "comment", ...(sprintSupported ? ["sprint"] : [])];
   return ["jira", "workitem", "view", key, "--json", "--fields", fields.join(",")];
 }
 
@@ -168,6 +168,8 @@ export function parseDetail(raw) {
     created: f.created ?? null,
     updated: f.updated ?? null,
     description: adfToText(f.description),
+    comments: (f.comment?.comments ?? []).map((c) => ({ id: String(c.id ?? ""), author: c.author?.displayName ?? null, created: c.created ?? null, body: adfToText(c.body) })),
+    commentTotal: f.comment?.total ?? 0,
   };
 }
 

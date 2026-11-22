@@ -395,7 +395,15 @@ export default class Jira extends View {
         .child(div().text_size(11).text_color(t.dim).child("Description"))
         .child(d.description
           ? v_flex().gap(0).children(d.description.split("\n").map((l) => div().min_h(18).child(l)))
-          : div().text_size(12).text_color(t.muted).child("Pas de description.")),
+          : div().text_size(12).text_color(t.muted).child("Pas de description."))
+        .child(div().pt(6).text_size(11).text_color(t.dim).child(`Commentaires (${d.commentTotal || d.comments.length})`))
+        .when(!d.comments.length, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun commentaire.")))
+        .children(d.comments.map((c) => v_flex().gap(4).p(10).rounded(8).bg(t.raised)
+          .child(h_flex().gap(8).text_size(11).text_color(t.dim)
+            .child(div().font_semibold().text_color(t.foreground).child(c.author ?? "Inconnu"))
+            .child(div().child(shortDate(c.created))))
+          .child(v_flex().children(c.body.split("\n").map((l) => div().min_h(18).child(l))))))
+        .when(d.commentTotal > d.comments.length, (e) => e.child(div().text_size(12).text_color(t.muted).child(`${d.commentTotal - d.comments.length} autres commentaires sur Jira.`))),
       h_flex().flex_none().h(44).px(14).gap(8).items_center().justify_end().border_t(1).border_color(t.border)
         .child(this.button("detail-open", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(d.key, cx), true)));
   }

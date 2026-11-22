@@ -200,7 +200,7 @@ test("parseDetail: reads the sheet of one ticket", () => {
     sprint: [{ name: "Sprint 1" }], description: doc(p(tx("Desc"))) } });
   assert.deepEqual(parseDetail(raw), { key: "AD-1", summary: "S", status: "En cours", statusCategory: "indeterminate", type: "Tâche",
     assignee: "Ann", reporter: "Bob", priority: "Medium", labels: ["devops"], sprints: ["Sprint 1"],
-    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100", description: "Desc" });
+    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100", description: "Desc", comments: [], commentTotal: 0 });
 });
 test("parseDetail: tolerates missing fields; acli may wrap the result in an array", () => {
   const d = parseDetail(JSON.stringify([{ key: "AD-2", fields: { summary: "X" } }]));
@@ -242,4 +242,23 @@ test("typeList: by id, epics first, sub-tasks last; mergeTypes keeps known ones"
   const list = typeList([mk("2", "Tâche", 0), mk("3", "Subtask", -1), mk("1", "Epic", 1), mk("2", "Tâche", 0), mk("", "", 0)]);
   assert.deepEqual(list.map((x) => x.id), ["1", "2", "3"]);
   assert.deepEqual(mergeTypes(list, [{ id: "9", name: "Story", level: 0 }]).map((x) => x.id), ["1", "2", "9", "3"]);
+});
+
+test("detailArgs asks for the comments", () => {
+  const a = detailArgs("AD-1", false);
+  assert.ok(a[a.indexOf("--fields") + 1].split(",").includes("comment"));
+});
+test("parseDetail: comments, oldest first, body flattened", () => {
+  const c = (id, name, created, text) => ({ id, author: { displayName: name }, created, body: doc(p(tx(text))) });
+  const d = parseDetail(JSON.stringify({ key: "AD-1", fields: { comment: { total: 2, comments: [c("1", "Ann", "2026-11-20T19:23:30.848+0100", "Un"), c("2", "Bob", "2026-11-21T08:00:00.000+0100", "Deux")] } } }));
+  assert.deepEqual(d.comments, [
+    { id: "1", author: "Ann", created: "2026-11-20T19:23:30.848+0100", body: "Un" },
+    { id: "2", author: "Bob", created: "2026-11-21T08:00:00.000+0100", body: "Deux" },
+  ]);
+  assert.equal(d.commentTotal, 2);
+});
+test("parseDetail: no comment field, or an author left out", () => {
+  assert.deepEqual(parseDetail(JSON.stringify({ key: "A-1", fields: {} })).comments, []);
+  const d = parseDetail(JSON.stringify({ key: "A-1", fields: { comment: { total: 1, comments: [{ id: "9", body: "texte brut" }] } } }));
+  assert.deepEqual(d.comments, [{ id: "9", author: null, created: null, body: "texte brut" }]);
 });
