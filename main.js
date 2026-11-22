@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home } from "herdr";
+import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
 import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
@@ -79,9 +79,8 @@ export default class Jira extends View {
     this.repos = props.repos ?? []; // the repositories found under the user's folder
     this.rootSet = props.rootSet === true;
     this.chain = []; // the ticket's ancestors, topmost first, shown above it
-    this.fullscreen = props.fullscreen === true;
+    this.inPage = false; // true when the sheet fills the pane (the list's own view) instead of a dialog
     this.history = Array.isArray(props.history) ? props.history : []; // { key, chain } of the tickets left behind, for "Retour"
-    this.base = { sprint: this.sprint, repos: this.repos, rootSet: this.rootSet }; // what a reopened dialog needs again
     this.loadDetail(props.ticket, Array.isArray(props.chain) ? props.chain : null, cx);
   }
 
@@ -232,17 +231,30 @@ export default class Jira extends View {
     if (this.detailKey) this.history.push({ key: this.detailKey, chain: this.chain });
   }
 
-  back(cx) {
-    const last = this.history.pop();
-    if (last) this.loadDetail(last.key, last.chain, cx);
-  }
-
-  // A dialog can't be resized once open: the same ticket opens again, at the other size, and the old one closes.
-  setFullscreen(on) {
-    openOverlay({ mod: "jira", kind: "dialog", width: on ? 0.96 : 640, height: on ? 0.96 : 520,
-      props: { ...this.base, ticket: this.detailKey, fullscreen: on, chain: this.chain, history: this.history } });
+  // The dialog's expand icon: the list view shows the sheet in the whole pane, as a page (it picks the request up through shared state).
+  expand() {
+    setShared("jira.page", { id: Date.now(), ticket: this.detailKey, chain: this.chain, history: this.history });
     closeOverlay(this.overlay);
   }
+
+  // In the list view: the sheet takes the pane's place until "Retour".
+  openPage(req, cx) {
+    this.inPage = true;
+    this.sprint = this.sprintSupported;
+    this.rootSet = Boolean(this.config.reposRoot);
+    this.repos = this.rootSet ? this.scan.repos : [];
+    this.chain = [];
+    this.history = Array.isArray(req.history) ? req.history : [];
+    this.loadDetail(req.ticket, Array.isArray(req.chain) ? req.chain : null, cx);
+  }
+
+  // "Retour": the ticket we came from, else (in the pane) the list.
+  back(cx) {
+    const last = this.history.pop();
+    if (last) { this.loadDetail(last.key, last.chain, cx); return; }
+    if (this.inPage) { this.inPage = false; this.detailKey = null; this.detail = null; setShared("jira.page", null); cx.notify(); } // the request is cleared: shared state is kept on disk
+  }
+
 
   // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
   // The repositories found under the folder go along: the dialog can't read this view's storage.
@@ -703,11 +715,15 @@ export default class Jira extends View {
     const d = this.detail;
     const shell = (...kids) => v_flex().id("jira-detail").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).children(kids);
     const head = h_flex().flex_none().h(40).px(14).gap(8).items_center().border_b(1).border_color(t.border)
-      .when(this.history.length > 0, (e) => e.child(this.button("detail-back", `← Retour (${this.history[this.history.length - 1].key})`, t, (_e, cx) => this.back(cx))))
+      .when(this.history.length > 0 || this.inPage, (e) => e.child(this.button("detail-back", this.history.length ? `← Retour (${this.history[this.history.length - 1].key})` : "← Liste", t, (_e, cx) => this.back(cx))))
       .child(div().text_size(12).text_color(t.dim).child(d ? `${d.key}${d.type ? ` · ${d.type}` : ""}` : this.detailKey))
       .child(div().flex_1())
-      .child(this.button("detail-size", this.fullscreen ? "Réduire" : "Plein écran", t, () => this.setFullscreen(!this.fullscreen)))
-      .child(this.button("detail-close", "Fermer", t, () => closeOverlay(this.overlay)));
+      .when(!this.inPage, (e) => e
+        .child(div().id("detail-expand").flex_none().size(26).flex().items_center().justify_center().rounded(6).cursor_pointer().border_1().border_color(t.border).bg(t.raised)
+          .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Afficher dans tout le panneau")
+          .on_click(() => this.expand())
+          .child(svg("mods/jira/expand.svg").size(14)))
+        .child(this.button("detail-close", "Fermer", t, () => closeOverlay(this.overlay))));
     if (this.detailState !== "ok") {
       const msg = this.detailState === "loading" ? this.message(t, "Chargement…")
         : this.detailState === "auth" ? this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login")
@@ -755,7 +771,10 @@ export default class Jira extends View {
         .child(this.button("detail-open", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(d.key, cx), true)));
   }
 
-  render() {
+  render(cx) {
+    // The dialog's expand icon asks, through shared state, for the sheet to fill this pane (a request older than 10 s is stale).
+    const req = shared("jira.page");
+    if (req && req.id !== this.lastPageId && !this.overlay && Date.now() - req.id < 10000) { this.lastPageId = req.id; this.openPage(req, cx); }
     if (this.detailKey) return this.renderDetail();
     const t = theme();
     const settings = this.view === "settings";
