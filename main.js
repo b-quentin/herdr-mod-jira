@@ -295,7 +295,7 @@ export default class Jira extends View {
   // multi: `current` is a list; picking toggles and keeps the menu open.
   dropdown(id, label, options, current, t, onPick, multi = false) {
     const open = this.menu === id;
-    const chosen = (value) => (multi ? current.includes(value) : value === current);
+    const chosen = (value) => (multi ? (value === null ? current.length === 0 : current.includes(value)) : value === current);
     return v_flex().id(`dd-box-${id}`).gap(3).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(this.button(`dd-${id}`, `${label} ▾`, t, (_e, cx) => { this.menu = open ? null : id; if (!open) this.handle.focus(); cx.notify(); }, open))
       .when(open, (e) => e.child(v_flex().p(3).gap(1).rounded(6).border_1().border_color(t.border).bg(t.popover).children(options.map(([value, text]) =>
@@ -312,13 +312,13 @@ export default class Jira extends View {
     const statusOptions = [[OPEN, "Tous sauf terminés"], ...this.knownStatuses.map((x) => [x.id, x.name]), ...c.statuses.filter((id) => id !== OPEN && !this.knownStatuses.some((x) => x.id === id)).map((id) => [id, id])];
     const statusLabel = c.statuses.length === 0 ? "Tous les statuts" : c.statuses.length === 1 ? nameOf(c.statuses[0]) : `${c.statuses.length} statuts`;
     const tnameOf = (id) => this.knownTypes.find((x) => x.id === id)?.name ?? id;
-    const typeOptions = [...this.knownTypes.map((x) => [x.id, x.name]), ...c.types.filter((id) => !this.knownTypes.some((x) => x.id === id)).map((id) => [id, id])];
+    const typeOptions = [[null, "Tous les types"], ...this.knownTypes.map((x) => [x.id, x.name]), ...c.types.filter((id) => !this.knownTypes.some((x) => x.id === id)).map((id) => [id, id])];
     const typeLabel = c.types.length === 0 ? "Tous les types" : c.types.length === 1 ? tnameOf(c.types[0]) : `${c.types.length} types`;
     return h_flex().flex_none().px(12).py(8).gap(8).items_start().flex_wrap().border_b(1).border_color(t.border)
       .child(this.dropdown("project", c.selected ?? "Projet", c.projects.map((p) => [p.key, p.key]), c.selected, t, (key, cx) => this.update({ ...c, selected: key, sprint: "@active", statuses: [], types: [] }, cx)))
       .when(this.sprintSupported, (e) => e.child(this.dropdown("sprint", sprintLabel, sprintOptions, c.sprint, t, (v, cx) => this.update({ ...c, sprint: v }, cx))))
       .child(this.dropdown("status", statusLabel, statusOptions, c.statuses, t, (id, cx) => this.update(toggleStatus(c, id), cx, id !== OPEN), true))
-      .child(this.dropdown("type", typeLabel, typeOptions, c.types, t, (id, cx) => this.update(toggleType(c, id), cx, true), true))
+      .child(this.dropdown("type", typeLabel, typeOptions, c.types, t, (id, cx) => (id === null ? this.update({ ...c, types: [] }, cx) : this.update(toggleType(c, id), cx, true)), true))
       .child(this.button("mine", c.mine ? "Mes tickets" : "Tous les tickets", t, (_e, cx) => this.update({ ...c, mine: !c.mine }, cx), c.mine));
   }
 
