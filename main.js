@@ -12,6 +12,12 @@ const typesKey = (project) => `types:${project}`;
 const PROJECTS_KEY = "projects:list";
 const REFRESH_CHOICES = [[0, "Désactivé"], [5, "5 min"], [15, "15 min"]];
 
+// One color per issue type, stable across sessions: from the type's id, so it doesn't depend on what else was discovered.
+const typeColor = (tk, t) => {
+  const palette = [t.accent, t.done, t.working, t.blocked, t.idle];
+  return palette[(Number(tk.typeId) || 0) % palette.length];
+};
+
 export default class Jira extends View {
   init(_props, cx) {
     // Opened as a dialog with { ticket }: shows that ticket's sheet and nothing else.
@@ -257,6 +263,7 @@ export default class Jira extends View {
     return v_flex().id(`tk-${tk.key}`).flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).hover((s) => s.bg(t.hover)).cursor_pointer()
       .on_click((_e, _cx) => this.showTicket(tk.key))
       .child(h_flex().gap(8).items_center()
+        .when(Boolean(tk.type), (e) => e.child(div().flex_none().px(6).py(1).rounded(4).bg(typeColor(tk, t)).text_size(11).text_color(t.background).child(tk.type)))
         .child(div().flex_none().text_size(12).text_color(t.dim).child(tk.key))
         .child(div().flex_1().min_w(0).truncate().child(tk.summary))
         .child(div().flex_none().px(6).py(1).rounded(4).border_1().border_color(color).text_size(11).text_color(color).child(tk.status))
@@ -265,7 +272,6 @@ export default class Jira extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); this.openTicket(tk.key, cx); })
           .child(svg("mods/jira/open.svg").size(14))))
       .child(h_flex().gap(8).text_size(11).text_color(t.dim)
-        .when(Boolean(tk.type), (e) => e.child(div().child(tk.type)))
         .child(div().child(tk.assignee ?? "Non assigné"))
         .children(tk.labels.map((l) => div().px(5).rounded(4).bg(t.raised).child(l))));
   }
