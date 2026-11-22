@@ -79,7 +79,10 @@ export default class Jira extends View {
     this.repos = props.repos ?? []; // the repositories found under the user's folder
     this.rootSet = props.rootSet === true;
     this.chain = []; // the ticket's ancestors, topmost first, shown above it
-    this.loadDetail(props.ticket, null, cx);
+    this.fullscreen = props.fullscreen === true;
+    this.history = Array.isArray(props.history) ? props.history : []; // { key, chain } of the tickets left behind, for "Retour"
+    this.base = { sprint: this.sprint, repos: this.repos, rootSet: this.rootSet }; // what a reopened dialog needs again
+    this.loadDetail(props.ticket, Array.isArray(props.chain) ? props.chain : null, cx);
   }
 
   // Shows one ticket in the dialog. `known`: its ancestors when they're already known (we came from one of them).
@@ -192,6 +195,7 @@ export default class Jira extends View {
   goChild(child, cx) {
     const d = this.detail;
     if (!d) return;
+    this.remember();
     const me = { key: d.key, summary: d.summary, status: d.status, statusCategory: d.statusCategory, type: d.type, typeId: d.typeId, typeLevel: 0 };
     this.loadDetail(child.key, [...this.chain, me], cx);
   }
@@ -218,7 +222,26 @@ export default class Jira extends View {
 
   goTo(index, cx) {
     const target = this.chain[index];
-    if (target) this.loadDetail(target.key, this.chain.slice(0, index), cx);
+    if (!target) return;
+    this.remember();
+    this.loadDetail(target.key, this.chain.slice(0, index), cx);
+  }
+
+  // The ticket being left is kept so "Retour" can come back to it.
+  remember() {
+    if (this.detailKey) this.history.push({ key: this.detailKey, chain: this.chain });
+  }
+
+  back(cx) {
+    const last = this.history.pop();
+    if (last) this.loadDetail(last.key, last.chain, cx);
+  }
+
+  // A dialog can't be resized once open: the same ticket opens again, at the other size, and the old one closes.
+  setFullscreen(on) {
+    openOverlay({ mod: "jira", kind: "dialog", width: on ? 0.96 : 640, height: on ? 0.96 : 520,
+      props: { ...this.base, ticket: this.detailKey, fullscreen: on, chain: this.chain, history: this.history } });
+    closeOverlay(this.overlay);
   }
 
   // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
@@ -680,8 +703,10 @@ export default class Jira extends View {
     const d = this.detail;
     const shell = (...kids) => v_flex().id("jira-detail").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).children(kids);
     const head = h_flex().flex_none().h(40).px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .when(this.history.length > 0, (e) => e.child(this.button("detail-back", `← Retour (${this.history[this.history.length - 1].key})`, t, (_e, cx) => this.back(cx))))
       .child(div().text_size(12).text_color(t.dim).child(d ? `${d.key}${d.type ? ` · ${d.type}` : ""}` : this.detailKey))
       .child(div().flex_1())
+      .child(this.button("detail-size", this.fullscreen ? "Réduire" : "Plein écran", t, () => this.setFullscreen(!this.fullscreen)))
       .child(this.button("detail-close", "Fermer", t, () => closeOverlay(this.overlay)));
     if (this.detailState !== "ok") {
       const msg = this.detailState === "loading" ? this.message(t, "Chargement…")
