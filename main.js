@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props } from "herdr";
-import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
+import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
@@ -68,6 +68,7 @@ export default class Jira extends View {
     this.detail = null;
     this.detailState = "loading"; // loading | ok | auth | error
     this.detailError = "";
+    this.children = []; // the tickets under this one, read after the sheet
     if (known) this.chain = known;
     const args = detailArgs(key, this.sprint);
     if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; cx.notify(); return; }
@@ -80,6 +81,7 @@ export default class Jira extends View {
         this.detail = d;
         this.detailState = "ok";
         cx.notify();
+        this.loadChildren(key, cx);
         if (!known) await this.climb(key, d.parent, cx);
       } catch (e) {
         if (this.detailKey !== key) return;
@@ -88,6 +90,26 @@ export default class Jira extends View {
       }
       cx.notify();
     });
+  }
+
+  loadChildren(key, cx) {
+    const args = childrenArgs(key);
+    if (!args) return;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("acli", args, { timeout: 30000 });
+        if (r.code === 0 && this.detailKey === key) this.children = parseTickets(r.stdout);
+      } catch { /* the sheet is already shown; the children are a bonus */ }
+      cx.notify();
+    });
+  }
+
+  // Opens a ticket from the list under the open one: the open one becomes its last parent.
+  goChild(child, cx) {
+    const d = this.detail;
+    if (!d) return;
+    const me = { key: d.key, summary: d.summary, status: d.status, statusCategory: d.statusCategory, type: d.type, typeId: d.typeId, typeLevel: 0 };
+    this.loadDetail(child.key, [...this.chain, me], cx);
   }
 
   // The parents above a ticket (its parent, then that one's parent...): one light request each, shown as they arrive.
@@ -444,6 +466,17 @@ export default class Jira extends View {
           .child(div().flex_1().min_w(0).text_size(16).font_semibold().child(d.summary))
           .child(div().flex_none().px(6).py(1).rounded(4).border_1().border_color(color).text_size(11).text_color(color).child(d.status)))
         .child(v_flex().gap(4).children(rows.map(([l, v]) => this.metaRow(t, l, v))))
+        .when(this.children.length > 0, (e) => e.child(v_flex().gap(4)
+          .child(div().text_size(11).text_color(t.dim).child(`Sous-tickets (${this.children.length})`))
+          .children(this.children.map((c) => {
+            const col = c.statusCategory === "done" ? t.done : c.statusCategory === "indeterminate" ? t.working : t.idle;
+            return h_flex().id(`child-${c.key}`).gap(8).items_center().px(8).py(5).rounded(6).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.goChild(c, cx))
+              .child(div().flex_none().px(5).rounded(4).bg(typeColor(c, t)).text_size(10).text_color(t.background).child(c.type))
+              .child(div().flex_none().text_size(11).text_color(t.dim).child(c.key))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.summary))
+              .child(div().flex_none().px(6).rounded(4).border_1().border_color(col).text_size(10).text_color(col).child(c.status));
+          }))))
         .child(div().text_size(11).text_color(t.dim).child("Description"))
         .child(d.description
           ? v_flex().gap(0).children(d.description.split("\n").map((l) => div().min_h(18).child(l)))

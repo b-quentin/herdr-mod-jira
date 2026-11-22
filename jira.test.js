@@ -279,3 +279,17 @@ test("detailArgs asks for the parent; ancestorArgs is light and refuses non-keys
   assert.ok(b[b.indexOf("--fields") + 1].split(",").includes("parent"));
   assert.equal(ancestorArgs("--web"), null);
 });
+
+import { childrenArgs } from "./jira.js";
+test("childrenArgs: the tickets under a story or epic, oldest first", () => {
+  const a = childrenArgs("AD-2");
+  assert.deepEqual(a.slice(0, 3), ["jira", "workitem", "search"]);
+  assert.equal(a[a.indexOf("--jql") + 1], 'parent = "AD-2" ORDER BY created ASC');
+  assert.ok(a.includes("--json"));
+  const fields = a[a.indexOf("--fields") + 1].split(",");
+  for (const f of ["key", "summary", "status", "issuetype", "assignee"]) assert.ok(fields.includes(f), f);
+});
+test("childrenArgs refuses anything that isn't a ticket key", () => {
+  assert.equal(childrenArgs('AD-2" OR project = "X'), null);
+  assert.equal(childrenArgs(undefined), null);
+});

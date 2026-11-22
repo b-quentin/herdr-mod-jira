@@ -193,3 +193,9 @@ export function shortDate(iso) {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(iso ?? ""));
   return m ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}` : "";
 }
+
+// The tickets under a story or an epic (its sub-tasks, its stories). The answer is read with parseTickets.
+export function childrenArgs(key) {
+  if (!openArgs(key)) return null;
+  return ["jira", "workitem", "search", "--jql", `parent = ${q(key)} ORDER BY created ASC`, "--json", "--limit", "50", "--fields", "key,summary,status,issuetype,assignee"];
+}
