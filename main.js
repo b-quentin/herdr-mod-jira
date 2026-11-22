@@ -2,7 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
-import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
+import { kanbanColumns, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
@@ -529,6 +529,44 @@ export default class Jira extends View {
         .children(tk.labels.map((l) => div().px(5).rounded(4).bg(t.raised).child(l))));
   }
 
+  // List or board: only a display choice, nothing to fetch again.
+  setDisplay(display, cx) {
+    this.config = { ...this.config, display };
+    saveConfig(localStorage, this.config);
+    cx.notify();
+  }
+
+  // The board: one column per status, a card per ticket; a click opens the ticket's sheet. Read-only (no moving cards: that would write to Jira).
+  kanban(t) {
+    const cols = kanbanColumns(this.tickets, this.knownStatuses, this.config.statuses);
+    return h_flex().id("jira-kanban").flex_1().min_h(0).p(12).gap(10).items_start().overflow_x_scroll()
+      .children(cols.map((col) => {
+        const color = col.category === "done" ? t.done : col.category === "indeterminate" ? t.working : t.idle;
+        return v_flex().id(`col-${col.id}`).flex_none().w(250).h_full().min_h(0).gap(8)
+          .child(h_flex().flex_none().gap(8).items_center().pb(6).border_b(2).border_color(color)
+            .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(col.name))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(String(col.tickets.length))))
+          .child(v_flex().id(`cards-${col.id}`).flex_1().min_h(0).overflow_y_scrollbar().gap(6)
+            .children(col.tickets.map((tk) => this.card(tk, t))));
+      }));
+  }
+
+  card(tk, t) {
+    return v_flex().id(`card-${tk.key}`).flex_none().p(8).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.showTicket(tk.key, cx))
+      .child(h_flex().gap(6).items_center()
+        .when(Boolean(tk.type), (e) => e.child(div().flex_none().px(5).rounded(4).bg(typeColor(tk, t)).text_size(10).text_color(t.background).child(tk.type)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tk.key))
+        .child(div().id(`kopen-${tk.key}`).flex_none().size(20).flex().items_center().justify_center().rounded(5).cursor_pointer()
+          .text_color(t.muted).hover((s) => s.bg(t.popover).text_color(t.foreground)).tooltip("Ouvrir dans Jira")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openTicket(tk.key, cx); })
+          .child(svg("mods/jira/open.svg").size(13))))
+      .child(div().text_size(12).child(tk.summary))
+      .child(h_flex().gap(6).flex_wrap().text_size(11).text_color(t.dim)
+        .child(div().child(tk.assignee ?? "Non assigné"))
+        .children(tk.labels.map((l) => div().px(5).rounded(4).bg(t.surface).child(l))));
+  }
+
   body(t) {
     if (!this.config.projects.length) return this.message(t, "Aucun projet Jira configuré", "Ouvre les réglages pour ajouter un projet.");
     if (this.status === "auth") return this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login");
@@ -536,6 +574,7 @@ export default class Jira extends View {
     if (this.status === "error") return this.message(t, "Erreur Jira", this.error);
     if (this.status === "loading" && !this.tickets.length) return this.message(t, "Chargement…");
     if (!this.tickets.length) return this.message(t, "Aucun ticket");
+    if (this.config.display === "kanban") return this.kanban(t);
     return div().id("jira-list").flex_1().min_h(0).overflow_y_scrollbar().child(v_flex().children(this.tickets.map((tk) => this.row(tk, t))));
   }
 
@@ -786,6 +825,9 @@ export default class Jira extends View {
         .child(div().font_semibold().child(settings ? "Jira · Réglages" : "Jira"))
         .child(div().flex_1())
         .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
+        .when(!settings && Boolean(c.selected), (e) => e
+          .child(this.button("view-list", "Liste", t, (_e, cx) => this.setDisplay("list", cx), c.display !== "kanban"))
+          .child(this.button("view-kanban", "Kanban", t, (_e, cx) => this.setDisplay("kanban", cx), c.display === "kanban")))
         .when(!settings && Boolean(c.selected), (e) => e.child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
         .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings) this.syncProjectInputs(); if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
       .when(!settings && c.projects.length > 0, (e) => e.child(this.filterBar(t)))

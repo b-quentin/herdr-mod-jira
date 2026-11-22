@@ -293,3 +293,22 @@ test("childrenArgs refuses anything that isn't a ticket key", () => {
   assert.equal(childrenArgs('AD-2" OR project = "X'), null);
   assert.equal(childrenArgs(undefined), null);
 });
+
+import { kanbanColumns } from "./jira.js";
+const kst = (id, name, category) => ({ id, name, category });
+const ktk = (key, statusId, status, statusCategory) => ({ key, statusId, status, statusCategory });
+test("kanbanColumns: one column per known status, to do first, done last, empty ones kept", () => {
+  const known = [kst("1", "À faire", "new"), kst("3", "En cours", "indeterminate"), kst("10", "Terminé", "done")];
+  const cols = kanbanColumns([ktk("A-1", "3", "En cours", "indeterminate"), ktk("A-2", "10", "Terminé", "done"), ktk("A-3", "3", "En cours", "indeterminate")], known);
+  assert.deepEqual(cols.map((c) => [c.name, c.tickets.map((x) => x.key)]), [["À faire", []], ["En cours", ["A-1", "A-3"]], ["Terminé", ["A-2"]]]);
+});
+test("kanbanColumns: a status missing from the known ones gets its column", () => {
+  const cols = kanbanColumns([ktk("A-1", "7", "Revue", "indeterminate")], [kst("1", "À faire", "new")]);
+  assert.deepEqual(cols.map((c) => c.id), ["1", "7"]);
+});
+test("kanbanColumns: the status filter narrows the columns", () => {
+  const known = [kst("1", "À faire", "new"), kst("3", "En cours", "indeterminate"), kst("10", "Terminé", "done")];
+  assert.deepEqual(kanbanColumns([], known, ["3", "10"]).map((c) => c.id), ["3", "10"]);
+  assert.deepEqual(kanbanColumns([], known, ["@open"]).map((c) => c.id), ["1", "3"]);
+  assert.deepEqual(kanbanColumns([], known, []).map((c) => c.id), ["1", "3", "10"]);
+});

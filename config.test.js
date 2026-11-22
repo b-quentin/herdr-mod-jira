@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig, saveConfig, addProject, removeProject } from "./config.js";
 
 const mem = (init = {}) => { const m = { ...init }; return { getItem: (k) => m[k] ?? null, setItem: (k, v) => { m[k] = v; }, m }; };
-const defaults = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "" };
+const defaults = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "", display: "list" };
 
 test("loadConfig: defaults on empty storage", () => {
   assert.deepEqual(loadConfig(mem()), defaults);

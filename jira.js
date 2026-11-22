@@ -199,3 +199,18 @@ export function childrenArgs(key) {
   if (!openArgs(key)) return null;
   return ["jira", "workitem", "search", "--jql", `parent = ${q(key)} ORDER BY created ASC`, "--json", "--limit", "50", "--fields", "key,summary,status,issuetype,assignee"];
 }
+
+// The board's columns: one per status, to do first and done last, each with its tickets (in the list's order).
+// `known`: the project's statuses ({ id, name, category }, already sorted); `filter`: the status filter of the settings
+// (ids, or "@open" = everything but done). Empty columns stay when no filter narrows them: a status nobody is in is useful to see.
+export function kanbanColumns(tickets, known, filter = []) {
+  const byId = new Map(known.map((s) => [s.id, { ...s, tickets: [] }]));
+  for (const t of tickets) {
+    if (!byId.has(t.statusId)) byId.set(t.statusId, { id: t.statusId, name: t.status, category: t.statusCategory, tickets: [] });
+    byId.get(t.statusId).tickets.push(t);
+  }
+  let cols = sorted([...byId.values()]);
+  if (filter.includes(OPEN)) cols = cols.filter((c) => c.category !== "done");
+  else if (filter.length) cols = cols.filter((c) => filter.includes(c.id));
+  return cols;
+}

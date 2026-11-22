@@ -1,7 +1,7 @@
 // The mod's settings. Pure: storage is passed in so `node --test` can run it.
 
 const KEY = "config";
-const DEFAULTS = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "" };
+const DEFAULTS = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "", display: "list" };
 
 export function loadConfig(storage) {
   let saved = {};
