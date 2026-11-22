@@ -88,6 +88,7 @@ export default class Jira extends View {
     const args = transitionArgs(this.move.key, this.move.to);
     if (!args || this.moveState === "working") return;
     this.moveState = "working";
+    this.moveError = "";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -115,11 +116,17 @@ export default class Jira extends View {
         .child(div().text_color(t.dim).child("→"))
         .child(div().px(8).py(2).rounded(5).border_1().border_color(t.accent).child(m.to)))
       .child(div().text_size(11).text_color(t.dim).child("Le statut du ticket sera modifié dans Jira."))
-      .when(this.moveState === "error", (e) => e.child(div().text_size(12).text_color(t.blocked).child(this.moveError)))
+      // What acli said, as is (a required field such as the time spent when closing a ticket, a transition the workflow forbids...).
+      .when(this.moveState === "error", (e) => e.child(v_flex().gap(4).p(8).rounded(6).border_1().border_color(t.blocked)
+        .child(div().text_size(11).font_semibold().text_color(t.blocked).child("Jira a refusé le déplacement"))
+        .child(v_flex().id("move-error").max_h(110).overflow_y_scrollbar().text_size(12)
+          .children(this.moveError.split("\n").filter((l) => l.trim()).map((l) => div().child(l))))
+        .child(div().text_size(11).text_color(t.muted).child("Le ticket n'a pas changé. Si Jira demande un champ (par exemple le temps passé), fais le déplacement depuis Jira."))))
       .child(div().flex_1())
       .child(h_flex().gap(8).justify_end()
-        .child(this.button("move-cancel", "Annuler", t, () => closeOverlay(this.overlay)))
-        .child(this.button("move-ok", this.moveState === "working" ? "Déplacement…" : "Confirmer", t, (_e, cx) => this.confirmMove(cx), true)));
+        .when(this.moveState === "error", (e) => e.child(this.button("move-jira", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(m.key, cx))))
+        .child(this.button("move-cancel", this.moveState === "error" ? "Fermer" : "Annuler", t, () => closeOverlay(this.overlay)))
+        .child(this.button("move-ok", this.moveState === "working" ? "Déplacement…" : this.moveState === "error" ? "Réessayer" : "Confirmer", t, (_e, cx) => this.confirmMove(cx), true)));
   }
 
   initDetail(props, cx) {
@@ -614,7 +621,7 @@ export default class Jira extends View {
     cx.notify();
     this.suppressClick = Boolean(d?.started); // the release of a drag is not a click on the card
     if (!d?.started || d.from === col.id) return;
-    openOverlay({ mod: "jira", kind: "dialog", modal: true, width: 440, height: 250, props: { move: { key: d.key, summary: d.summary, from: d.fromName, to: col.name } } });
+    openOverlay({ mod: "jira", kind: "dialog", modal: true, width: 460, height: 340, props: { move: { key: d.key, summary: d.summary, from: d.fromName, to: col.name } } });
   }
 
   card(tk, t, col) {
