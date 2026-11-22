@@ -21,7 +21,7 @@ export function addProject(config, key, labels) {
   const clean = [...new Set(labels.map((l) => String(l).trim()).filter(Boolean))];
   const exists = config.projects.some((p) => p.key === k);
   const projects = exists
-    ? config.projects.map((p) => (p.key === k ? { key: k, labels: clean } : p))
+    ? config.projects.map((p) => (p.key === k ? { ...p, key: k, labels: clean } : p))
     : [...config.projects, { key: k, labels: clean }];
   return { ...config, projects, selected: config.selected ?? k };
 }
@@ -43,4 +43,10 @@ export function toggleStatus(config, name) {
 export function toggleType(config, id) {
   const types = config.types.includes(id) ? config.types.filter((t) => t !== id) : [...config.types, id];
   return { ...config, types };
+}
+
+// The local clone whose branches and commits are shown under the project's tickets ("" = none).
+export function setRepo(config, key, path) {
+  const repo = String(path ?? "").trim();
+  return { ...config, projects: config.projects.map((p) => (p.key === key ? { ...p, repo } : p)) };
 }

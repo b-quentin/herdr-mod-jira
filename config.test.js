@@ -89,3 +89,18 @@ test("toggleType adds then removes an issue type id", () => {
   assert.deepEqual(toggleType(a, "10012").types, ["10001", "10012"]);
   assert.deepEqual(toggleType(a, "10001").types, []);
 });
+
+import { setRepo } from "./config.js";
+test("setRepo sets the local clone of one project, trimmed; empty clears it", () => {
+  let c = addProject(loadConfig({ getItem: () => null }), "AD", []);
+  c = addProject(c, "SAM", []);
+  const a = setRepo(c, "AD", "  ~/x/admiral  ");
+  assert.equal(a.projects.find((p) => p.key === "AD").repo, "~/x/admiral");
+  assert.equal(a.projects.find((p) => p.key === "SAM").repo, undefined);
+  assert.equal(setRepo(a, "AD", "").projects[0].repo, "");
+});
+test("addProject on a known key keeps its repo", () => {
+  let c = setRepo(addProject(loadConfig({ getItem: () => null }), "AD", []), "AD", "/r");
+  c = addProject(c, "AD", ["devops"]);
+  assert.deepEqual(c.projects[0], { key: "AD", labels: ["devops"], repo: "/r" });
+});

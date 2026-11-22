@@ -1,8 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify, openOverlay, closeOverlay, props } from "herdr";
+import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home } from "herdr";
 import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
-import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType } from "./config.js";
+import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, branchesPath, parseMrs, parseRemoteBranches, mergeBranches, expandHome } from "./dev.js";
+import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, setRepo } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
 const cacheKey = (project) => `cache:${project}`;
@@ -43,6 +44,8 @@ export default class Jira extends View {
     this.availableError = "";
     this.discovered = null; // the project whose statuses were looked up this session
     this.handle = cx.focus_handle();
+    this.repoInput = InputState.new({ placeholder: "Dépôt local du projet (ex. ~/projets/app)" });
+    this.repoInput.on("submit", (_e, cx) => this.saveRepo(cx));
     this.keyInput = InputState.new({ placeholder: "Clé du projet (ex. ABC)" });
     this.labelsInput = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
     this.keyInput.on("submit", (_e, cx) => this.add(cx));
@@ -58,6 +61,7 @@ export default class Jira extends View {
   initDetail(props, cx) {
     this.overlay = props.overlay;
     this.sprint = props.sprint !== false;
+    this.repos = props.repos ?? {}; // Jira project key -> local clone
     this.chain = []; // the ticket's ancestors, topmost first, shown above it
     this.loadDetail(props.ticket, null, cx);
   }
@@ -69,6 +73,7 @@ export default class Jira extends View {
     this.detailState = "loading"; // loading | ok | auth | error
     this.detailError = "";
     this.children = []; // the tickets under this one, read after the sheet
+    this.dev = { state: "idle", branches: [], commits: [], mrs: [], notes: [], cwd: "" }; // branches, commits and MRs, read after the sheet
     if (known) this.chain = known;
     const args = detailArgs(key, this.sprint);
     if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; cx.notify(); return; }
@@ -82,6 +87,7 @@ export default class Jira extends View {
         this.detailState = "ok";
         cx.notify();
         this.loadChildren(key, cx);
+        this.loadDev(key, cx);
         if (!known) await this.climb(key, d.parent, cx);
       } catch (e) {
         if (this.detailKey !== key) return;
@@ -101,6 +107,65 @@ export default class Jira extends View {
         if (r.code === 0 && this.detailKey === key) this.children = parseTickets(r.stdout);
       } catch { /* the sheet is already shown; the children are a bonus */ }
       cx.notify();
+    });
+  }
+
+  // Branches, commits and merge requests whose name or message has the ticket's key: git in the local clone, glab for GitLab.
+  // Each step that fails adds a note and the others still show.
+  loadDev(key, cx) {
+    const dir = expandHome(this.repos[key.split("-")[0].toUpperCase()] ?? "", home());
+    const dev = { state: dir ? "loading" : "norepo", branches: [], commits: [], mrs: [], notes: [], cwd: dir };
+    this.dev = dev;
+    if (!dir) return;
+    const alive = () => this.detailKey === key && this.dev === dev;
+    const git = async (args) => {
+      const r = await exec("git", args, { cwd: dir, timeout: 30000 });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+      return r.stdout;
+    };
+    cx.spawn(async (cx) => {
+      let remote = null;
+      try {
+        dev.branches = parseRefs(await git(REFS_ARGS), key);
+        let found = parseCommits(await git(["log", "--all", "-i", `--grep=${key}`, COMMITS_FORMAT, "-n", "100", "--"]));
+        found = keepKeyed(found, key);
+        if (dev.branches.length) {
+          let base = "main";
+          try { base = (await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).trim() || base; } catch { /* no origin/HEAD: main */ }
+          const refs = dev.branches.map((b) => (b.local ? b.name : `origin/${b.name}`));
+          try { found = [...found, ...parseCommits(await git(["log", ...refs, "--not", base, COMMITS_FORMAT, "-n", "50", "--"]))]; } catch { /* base branch missing: only the messages */ }
+        }
+        dev.commits = mergeCommits(found);
+        remote = gitlabProject(await git(["remote", "get-url", "origin"]));
+      } catch (e) {
+        dev.notes.push(`git : ${String(e?.message ?? e).split("\n")[0]}`);
+      }
+      if (!alive()) return;
+      cx.notify();
+      if (remote) {
+        const glab = async (path) => {
+          const r = await exec("glab", ["api", "--hostname", remote.host, path], { cwd: dir, timeout: 30000 });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+          return r.stdout;
+        };
+        const [mrs, names] = await Promise.allSettled([glab(mrsPath(remote)), glab(branchesPath(remote, key))]);
+        try { if (mrs.status === "rejected") throw mrs.reason; dev.mrs = parseMrs(mrs.value, key); } catch (e) { dev.notes.push(`GitLab : ${String(e?.message ?? e).split("\n")[0]}`); }
+        try { if (names.status === "rejected") throw names.reason; dev.branches = mergeBranches(dev.branches, parseRemoteBranches(names.value)); } catch { /* the MRs note is enough */ }
+      } else if (!dev.notes.length) dev.notes.push("Pas de remote GitLab sur ce dépôt : MRs indisponibles.");
+      if (!alive()) return;
+      dev.state = "ok";
+      cx.notify();
+    });
+  }
+
+  openMr(iid, cx) {
+    cx.spawn(async () => {
+      try {
+        const r = await exec("glab", ["mr", "view", String(iid), "--web"], { cwd: this.dev.cwd, timeout: 20000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+      } catch (e) {
+        notify({ title: `Impossible d'ouvrir la MR !${iid}`, body: String(e?.message ?? e), level: "error" });
+      }
     });
   }
 
@@ -139,7 +204,7 @@ export default class Jira extends View {
 
   // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
   showTicket(key) {
-    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported } });
+    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported, repos: Object.fromEntries(this.config.projects.filter((p) => p.repo).map((p) => [p.key, p.repo])) } });
   }
 
   readSprints(project) {
@@ -235,10 +300,21 @@ export default class Jira extends View {
       this.knownStatuses = this.readStatuses(config.selected);
       this.knownTypes = this.readTypes(config.selected);
       this.status = "idle";
+      this.syncRepoInput();
     }
     if (!keepMenu) this.menu = null;
     this.fetch(cx);
     cx.notify();
+  }
+
+  saveRepo(cx) {
+    if (!this.config.selected) return;
+    this.update(setRepo(this.config, this.config.selected, this.repoInput.value()), cx);
+  }
+
+  syncRepoInput() {
+    const p = this.config.projects.find((x) => x.key === this.config.selected);
+    this.repoInput.set_value(p?.repo ?? "");
   }
 
   add(cx) {
@@ -407,13 +483,16 @@ export default class Jira extends View {
       .child(div().text_size(11).text_color(t.dim).child("Projets suivis"))
       .children(c.projects.map((p) => h_flex().gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised)
         .child(div().font_semibold().child(p.key))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.labels.length ? p.labels.join(", ") : "aucun libellé"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${p.labels.length ? p.labels.join(", ") : "aucun libellé"}${p.repo ? ` · ${p.repo}` : ""}`))
         .child(this.button(`rm-${p.key}`, "Retirer", t, (_e, cx) => this.update(removeProject(c, p.key), cx)))))
       .when(!c.projects.length, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet.")))
       .child(this.availableProjects(t))
       .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
       .child(field(this.keyInput)).child(field(this.labelsInput))
       .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)))
+      .child(div().pt(6).text_size(11).text_color(t.dim).child(`Dépôt local de ${c.selected ?? "…"} (branches, commits, MRs)`))
+      .child(field(this.repoInput))
+      .child(h_flex().child(this.button("repo-save", "Enregistrer le dépôt", t, (_e, cx) => this.saveRepo(cx))))
       .child(div().pt(6).text_size(11).text_color(t.dim).child("Rafraîchissement automatique"))
       .child(h_flex().gap(6).children(REFRESH_CHOICES.map(([m, text]) =>
         this.button(`refresh-${m}`, text, t, (_e, cx) => this.update({ ...c, refreshMinutes: m }, cx), c.refreshMinutes === m))));
@@ -437,6 +516,37 @@ export default class Jira extends View {
           .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(p.summary)),
         div().flex_none().text_size(11).text_color(t.dim).child("›"),
       ]));
+  }
+
+  devSection(t) {
+    const dev = this.dev;
+    if (dev.state === "idle") return div();
+    const title = (text) => div().text_size(11).text_color(t.dim).child(text);
+    if (dev.state === "norepo") return v_flex().gap(4).child(title("Développement")).child(div().text_size(12).text_color(t.muted).child("Associe un dépôt local à ce projet dans les réglages (⚙) pour voir branches, commits et MRs."));
+    const chip = (text, color) => div().flex_none().px(5).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
+    const mrColor = (m) => (m.state === "merged" ? t.done : m.state === "closed" ? t.blocked : t.working);
+    const none = !dev.branches.length && !dev.commits.length && !dev.mrs.length;
+    return v_flex().gap(8).child(title(dev.state === "loading" ? "Développement…" : "Développement"))
+      .when(dev.state === "ok" && none, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucune branche, commit ni MR avec cette clé.")))
+      .when(dev.branches.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Branches (${dev.branches.length})`))
+        .children(dev.branches.map((b) => h_flex().gap(6).items_center().px(8).py(4).rounded(6).bg(t.raised)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(b.name))
+          .when(b.local, (x) => x.child(chip("local", t.accent)))
+          .when(b.remote, (x) => x.child(chip("distante", t.idle)))))))
+      .when(dev.mrs.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Merge requests (${dev.mrs.length})`))
+        .children(dev.mrs.map((m) => h_flex().id(`mr-${m.iid}`).gap(8).items_center().px(8).py(5).rounded(6).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip("Ouvrir la MR dans GitLab")
+          .on_click((_e, cx) => this.openMr(m.iid, cx))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(`!${m.iid}`))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(m.title))
+          .when(m.draft, (x) => x.child(chip("brouillon", t.muted)))
+          .child(chip(m.state === "opened" ? "ouverte" : m.state === "merged" ? "fusionnée" : m.state === "closed" ? "fermée" : m.state, mrColor(m)))))))
+      .when(dev.commits.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Commits (${dev.commits.length})`))
+        .children(dev.commits.map((c) => h_flex().gap(8).items_center().px(8).py(4).rounded(6).bg(t.raised)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(c.short))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.subject))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(`${c.author} · ${shortDate(c.date).slice(0, 10)}`))))))
+      .children(dev.notes.map((n) => div().text_size(11).text_color(t.muted).child(n)));
   }
 
   renderDetail() {
@@ -477,6 +587,7 @@ export default class Jira extends View {
               .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.summary))
               .child(div().flex_none().px(6).rounded(4).border_1().border_color(col).text_size(10).text_color(col).child(c.status));
           }))))
+        .child(this.devSection(t))
         .child(div().text_size(11).text_color(t.dim).child("Description"))
         .child(d.description
           ? v_flex().gap(0).children(d.description.split("\n").map((l) => div().min_h(18).child(l)))
@@ -506,7 +617,7 @@ export default class Jira extends View {
         .child(div().flex_1())
         .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
         .when(!settings && Boolean(c.selected), (e) => e.child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
-        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
+        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings) this.syncRepoInput(); if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
       .when(!settings && c.projects.length > 0, (e) => e.child(this.filterBar(t)))
       .child(settings ? this.settings(t) : this.body(t));
   }
