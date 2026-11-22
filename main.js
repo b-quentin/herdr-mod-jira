@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props } from "herdr";
-import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
+import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
@@ -56,25 +56,63 @@ export default class Jira extends View {
   }
 
   initDetail(props, cx) {
-    this.detailKey = props.ticket;
     this.overlay = props.overlay;
+    this.sprint = props.sprint !== false;
+    this.chain = []; // the ticket's ancestors, topmost first, shown above it
+    this.loadDetail(props.ticket, null, cx);
+  }
+
+  // Shows one ticket in the dialog. `known`: its ancestors when they're already known (we came from one of them).
+  loadDetail(key, known, cx) {
+    this.detailKey = key;
     this.detail = null;
     this.detailState = "loading"; // loading | ok | auth | error
     this.detailError = "";
-    const args = detailArgs(props.ticket, props.sprint !== false);
-    if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; return; }
+    if (known) this.chain = known;
+    const args = detailArgs(key, this.sprint);
+    if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; cx.notify(); return; }
     cx.spawn(async (cx) => {
       try {
         const r = await exec("acli", args, { timeout: 60000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        this.detail = parseDetail(r.stdout);
+        const d = parseDetail(r.stdout);
+        if (this.detailKey !== key) return; // the user moved to another ticket meanwhile
+        this.detail = d;
         this.detailState = "ok";
+        cx.notify();
+        if (!known) await this.climb(key, d.parent, cx);
       } catch (e) {
+        if (this.detailKey !== key) return;
         this.detailState = classifyError(e?.message) === "auth" ? "auth" : "error";
         this.detailError = String(e?.message ?? e);
       }
       cx.notify();
     });
+  }
+
+  // The parents above a ticket (its parent, then that one's parent...): one light request each, shown as they arrive.
+  async climb(key, parent, cx) {
+    const up = [];
+    this.chain = [];
+    for (let depth = 0; parent && depth < 6; depth++) {
+      up.unshift(parent);
+      if (this.detailKey !== key) return;
+      this.chain = [...up];
+      cx.notify();
+      const args = ancestorArgs(parent.key);
+      if (!args) return;
+      try {
+        const r = await exec("acli", args, { timeout: 30000 });
+        if (r.code !== 0) return;
+        parent = parseDetail(r.stdout).parent;
+      } catch { return; }
+    }
+    if (this.detailKey === key) { this.chain = [...up]; cx.notify(); }
+  }
+
+  goTo(index, cx) {
+    const target = this.chain[index];
+    if (target) this.loadDetail(target.key, this.chain.slice(0, index), cx);
   }
 
   // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
@@ -365,6 +403,20 @@ export default class Jira extends View {
       .child(div().flex_1().min_w(0).text_color(t.foreground).child(value));
   }
 
+  // The parents above the open ticket, topmost first: a click opens that one in the same dialog.
+  crumbs(t) {
+    return h_flex().flex_none().px(14).py(6).gap(6).items_center().flex_wrap().border_b(1).border_color(t.border).bg(t.raised)
+      .children(this.chain.flatMap((p, i) => [
+        h_flex().id(`crumb-${p.key}`).gap(6).items_center().max_w(260).px(6).py(2).rounded(5).cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip(`${p.type} ${p.key} : ${p.summary}`)
+          .on_click((_e, cx) => this.goTo(i, cx))
+          .child(div().flex_none().px(5).rounded(4).bg(typeColor(p, t)).text_size(10).text_color(t.background).child(p.type))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(p.key))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(p.summary)),
+        div().flex_none().text_size(11).text_color(t.dim).child("›"),
+      ]));
+  }
+
   renderDetail() {
     const t = theme();
     const d = this.detail;
@@ -377,7 +429,7 @@ export default class Jira extends View {
       const msg = this.detailState === "loading" ? this.message(t, "Chargement…")
         : this.detailState === "auth" ? this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login")
         : this.message(t, "Impossible de lire le ticket", this.detailError);
-      return shell(head, msg);
+      return shell(head, ...(this.chain.length ? [this.crumbs(t)] : []), msg);
     }
     const color = d.statusCategory === "done" ? t.done : d.statusCategory === "indeterminate" ? t.working : t.idle;
     const rows = [
@@ -386,7 +438,7 @@ export default class Jira extends View {
       ["Libellés", d.labels.length ? d.labels.join(", ") : "—"],
       ["Créé le", shortDate(d.created) || "—"], ["Mis à jour le", shortDate(d.updated) || "—"],
     ];
-    return shell(head,
+    return shell(head, ...(this.chain.length ? [this.crumbs(t)] : []),
       v_flex().id("detail-body").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(12)
         .child(h_flex().gap(10).items_start()
           .child(div().flex_1().min_w(0).text_size(16).font_semibold().child(d.summary))

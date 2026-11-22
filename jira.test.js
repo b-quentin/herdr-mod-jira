@@ -200,7 +200,7 @@ test("parseDetail: reads the sheet of one ticket", () => {
     sprint: [{ name: "Sprint 1" }], description: doc(p(tx("Desc"))) } });
   assert.deepEqual(parseDetail(raw), { key: "AD-1", summary: "S", status: "En cours", statusCategory: "indeterminate", type: "Tâche",
     assignee: "Ann", reporter: "Bob", priority: "Medium", labels: ["devops"], sprints: ["Sprint 1"],
-    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100", description: "Desc", comments: [], commentTotal: 0 });
+    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100", description: "Desc", comments: [], commentTotal: 0, parent: null, typeId: "" });
 });
 test("parseDetail: tolerates missing fields; acli may wrap the result in an array", () => {
   const d = parseDetail(JSON.stringify([{ key: "AD-2", fields: { summary: "X" } }]));
@@ -261,4 +261,21 @@ test("parseDetail: no comment field, or an author left out", () => {
   assert.deepEqual(parseDetail(JSON.stringify({ key: "A-1", fields: {} })).comments, []);
   const d = parseDetail(JSON.stringify({ key: "A-1", fields: { comment: { total: 1, comments: [{ id: "9", body: "texte brut" }] } } }));
   assert.deepEqual(d.comments, [{ id: "9", author: null, created: null, body: "texte brut" }]);
+});
+
+import { ancestorArgs } from "./jira.js";
+test("parseDetail: the parent, with its type; null when there is none", () => {
+  const raw = JSON.stringify({ key: "AD-8", fields: { issuetype: { id: "10010", name: "Subtask" }, parent: { key: "AD-2", fields: { summary: "Story", status: { name: "En cours", statusCategory: { key: "indeterminate" } }, issuetype: { id: "10012", name: "Story", hierarchyLevel: 0 } } } } });
+  const d = parseDetail(raw);
+  assert.deepEqual(d.parent, { key: "AD-2", summary: "Story", status: "En cours", statusCategory: "indeterminate", type: "Story", typeId: "10012", typeLevel: 0 });
+  assert.equal(d.typeId, "10010");
+  assert.equal(parseDetail(JSON.stringify({ key: "A-1", fields: {} })).parent, null);
+});
+test("detailArgs asks for the parent; ancestorArgs is light and refuses non-keys", () => {
+  const a = detailArgs("AD-1", false);
+  assert.ok(a[a.indexOf("--fields") + 1].split(",").includes("parent"));
+  const b = ancestorArgs("AD-2");
+  assert.deepEqual(b.slice(0, 4), ["jira", "workitem", "view", "AD-2"]);
+  assert.ok(b[b.indexOf("--fields") + 1].split(",").includes("parent"));
+  assert.equal(ancestorArgs("--web"), null);
 });

@@ -113,7 +113,7 @@ export function openArgs(key) {
 // The whole sheet of one ticket (the list only asks for a few fields).
 export function detailArgs(key, sprintSupported) {
   if (!openArgs(key)) return null;
-  const fields = ["summary", "status", "issuetype", "assignee", "reporter", "priority", "labels", "created", "updated", "description", "comment", ...(sprintSupported ? ["sprint"] : [])];
+  const fields = ["summary", "status", "issuetype", "assignee", "reporter", "priority", "labels", "created", "updated", "description", "comment", "parent", ...(sprintSupported ? ["sprint"] : [])];
   return ["jira", "workitem", "view", key, "--json", "--fields", fields.join(",")];
 }
 
@@ -149,6 +149,19 @@ export function adfToText(doc) {
   return (doc.content ?? []).map(block).join("\n\n").trim();
 }
 
+// A ticket's parent only needs a few fields; its own parent comes with the same answer.
+export function ancestorArgs(key) {
+  if (!openArgs(key)) return null;
+  return ["jira", "workitem", "view", key, "--json", "--fields", "summary,status,issuetype,parent"];
+}
+
+// The parent shown above a ticket (a sub-task's story, a story's epic): { key, summary, status, statusCategory, type, typeId, typeLevel }.
+function parseParent(p) {
+  if (!p?.key) return null;
+  const f = p.fields ?? {};
+  return { key: p.key, summary: f.summary ?? "", status: f.status?.name ?? "", statusCategory: f.status?.statusCategory?.key ?? "", type: f.issuetype?.name ?? "", typeId: f.issuetype?.id ?? "", typeLevel: f.issuetype?.hierarchyLevel ?? 0 };
+}
+
 export function parseDetail(raw) {
   let it = JSON.parse(raw);
   if (Array.isArray(it)) it = it[0];
@@ -168,6 +181,8 @@ export function parseDetail(raw) {
     created: f.created ?? null,
     updated: f.updated ?? null,
     description: adfToText(f.description),
+    parent: parseParent(f.parent),
+    typeId: f.issuetype?.id ?? "",
     comments: (f.comment?.comments ?? []).map((c) => ({ id: String(c.id ?? ""), author: c.author?.displayName ?? null, created: c.created ?? null, body: adfToText(c.body) })),
     commentTotal: f.comment?.total ?? 0,
   };
