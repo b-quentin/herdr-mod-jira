@@ -2,7 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared } from "herdr";
 import * as fs from "fs/promises";
-import { kanbanColumns, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
+import { kanbanColumns, transitionArgs, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
@@ -26,6 +26,7 @@ export default class Jira extends View {
   init(_props, cx) {
     // Opened as a dialog with { ticket }: shows that ticket's sheet and nothing else.
     const given = props();
+    if (given?.move) return this.initMove(given);
     if (given?.ticket) return this.initDetail(given, cx);
     this.config = loadConfig(localStorage);
     this.sprintSupported = localStorage.getItem(SPRINT_KEY) !== "false";
@@ -35,6 +36,8 @@ export default class Jira extends View {
     this.busy = false;
     this.again = false;
     this.fetchedAt = 0;
+    this.drag = null; // a card being dragged on the board: { key, summary, from (status id), fromName, started }
+    this.over = null; // the status id of the column under the pointer while dragging
     // Views with different props get separate storage: open this mod with no props.
     this.view = "list"; // list | settings
     this.menu = null; // null | "project" | "sprint"
@@ -71,6 +74,52 @@ export default class Jira extends View {
     });
     if (this.config.selected && !checking()) this.fetch(cx);
     if (this.config.reposRoot && Date.now() - this.scan.at > SCAN_MAX_AGE) this.scanNow(cx);
+  }
+
+  // The confirmation dialog of a move: it only acts when the user presses "Confirmer".
+  initMove(props) {
+    this.move = props.move; // { key, summary, from, to }
+    this.overlay = props.overlay;
+    this.moveState = "ask"; // ask | working | error
+    this.moveError = "";
+  }
+
+  confirmMove(cx) {
+    const args = transitionArgs(this.move.key, this.move.to);
+    if (!args || this.moveState === "working") return;
+    this.moveState = "working";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("acli", args, { timeout: 60000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        setShared("jira.refresh", { id: Date.now() }); // the list view refreshes itself
+        closeOverlay(this.overlay);
+        return;
+      } catch (e) {
+        this.moveState = "error";
+        this.moveError = String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+  }
+
+  renderMove() {
+    const t = theme();
+    const m = this.move;
+    return v_flex().id("jira-move").size_full().bg(t.surface).text_color(t.foreground).text_size(13).p(16).gap(12)
+      .child(div().text_size(15).font_semibold().child(`Déplacer ${m.key} ?`))
+      .child(div().text_size(12).text_color(t.muted).child(m.summary))
+      .child(h_flex().gap(8).items_center().flex_wrap()
+        .child(div().px(8).py(2).rounded(5).border_1().border_color(t.border).child(m.from))
+        .child(div().text_color(t.dim).child("→"))
+        .child(div().px(8).py(2).rounded(5).border_1().border_color(t.accent).child(m.to)))
+      .child(div().text_size(11).text_color(t.dim).child("Le statut du ticket sera modifié dans Jira."))
+      .when(this.moveState === "error", (e) => e.child(div().text_size(12).text_color(t.blocked).child(this.moveError)))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).justify_end()
+        .child(this.button("move-cancel", "Annuler", t, () => closeOverlay(this.overlay)))
+        .child(this.button("move-ok", this.moveState === "working" ? "Déplacement…" : "Confirmer", t, (_e, cx) => this.confirmMove(cx), true)));
   }
 
   initDetail(props, cx) {
@@ -539,21 +588,39 @@ export default class Jira extends View {
   // The board: one column per status, a card per ticket; a click opens the ticket's sheet. Read-only (no moving cards: that would write to Jira).
   kanban(t) {
     const cols = kanbanColumns(this.tickets, this.knownStatuses, this.config.statuses);
-    return h_flex().id("jira-kanban").flex_1().min_h(0).p(12).gap(10).items_start().overflow_x_scroll()
-      .children(cols.map((col) => {
-        const color = col.category === "done" ? t.done : col.category === "indeterminate" ? t.working : t.idle;
-        return v_flex().id(`col-${col.id}`).flex_none().w(250).h_full().min_h(0).gap(8)
-          .child(h_flex().flex_none().gap(8).items_center().pb(6).border_b(2).border_color(color)
-            .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(col.name))
-            .child(div().flex_none().text_size(11).text_color(t.dim).child(String(col.tickets.length))))
-          .child(v_flex().id(`cards-${col.id}`).flex_1().min_h(0).overflow_y_scrollbar().gap(6)
-            .children(col.tickets.map((tk) => this.card(tk, t))));
-      }));
+    const dragging = this.drag?.started;
+    return v_flex().flex_1().min_h(0)
+      .when(Boolean(dragging), (e) => e.child(div().flex_none().px(12).py(4).text_size(11).text_color(t.muted).bg(t.raised).child(`Déplacement de ${this.drag.key} : relâche sur une colonne (Échap pour annuler)`)))
+      .child(h_flex().id("jira-kanban").flex_1().min_h(0).p(12).gap(10).items_start().overflow_x_scroll()
+        .children(cols.map((col) => {
+          const color = col.category === "done" ? t.done : col.category === "indeterminate" ? t.working : t.idle;
+          const target = dragging && this.over === col.id && this.drag.from !== col.id;
+          return v_flex().id(`col-${col.id}`).flex_none().w(250).h_full().min_h(0).gap(8).p(4).rounded(8).border_1().border_color(target ? t.accent : t.surface).bg(target ? t.selected : t.surface)
+            .on_mouse_move((_e, cx) => { if (this.drag) { this.drag.started = true; this.over = col.id; cx.notify(); } })
+            .on_mouse_up("left", (_e, cx) => this.dropOn(col, cx))
+            .child(h_flex().flex_none().gap(8).items_center().pb(6).border_b(2).border_color(color)
+              .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(col.name))
+              .child(div().flex_none().text_size(11).text_color(t.dim).child(String(col.tickets.length))))
+            .child(v_flex().id(`cards-${col.id}`).flex_1().min_h(0).overflow_y_scrollbar().gap(6)
+              .children(col.tickets.map((tk) => this.card(tk, t, col))));
+        })));
   }
 
-  card(tk, t) {
+  // Released over a column other than the card's own: ask first, the status only changes when confirmed.
+  dropOn(col, cx) {
+    const d = this.drag;
+    this.drag = null;
+    this.over = null;
+    cx.notify();
+    this.suppressClick = Boolean(d?.started); // the release of a drag is not a click on the card
+    if (!d?.started || d.from === col.id) return;
+    openOverlay({ mod: "jira", kind: "dialog", modal: true, width: 440, height: 250, props: { move: { key: d.key, summary: d.summary, from: d.fromName, to: col.name } } });
+  }
+
+  card(tk, t, col) {
     return v_flex().id(`card-${tk.key}`).flex_none().p(8).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.showTicket(tk.key, cx))
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { if (this.suppressClick) { this.suppressClick = false; return; } this.showTicket(tk.key, cx); })
+      .on_mouse_down("left", () => { this.suppressClick = false; this.drag = { key: tk.key, summary: tk.summary, from: col.id, fromName: col.name, started: false }; })
       .child(h_flex().gap(6).items_center()
         .when(Boolean(tk.type), (e) => e.child(div().flex_none().px(5).rounded(4).bg(typeColor(tk, t)).text_size(10).text_color(t.background).child(tk.type)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tk.key))
@@ -811,16 +878,24 @@ export default class Jira extends View {
   }
 
   render(cx) {
+    if (this.move) return this.renderMove();
     // The dialog's expand icon asks, through shared state, for the sheet to fill this pane (a request older than 10 s is stale).
     const req = shared("jira.page");
     if (req && req.id !== this.lastPageId && !this.overlay && Date.now() - req.id < 10000) { this.lastPageId = req.id; this.openPage(req, cx); }
+    // A confirmed move (the confirmation dialog is another copy of the mod) asks this view to refresh, through shared state.
+    const refresh = shared("jira.refresh");
+    if (refresh && refresh.id !== this.lastRefreshId && !this.overlay && Date.now() - refresh.id < 10000) { this.lastRefreshId = refresh.id; this.fetch(cx); }
     if (this.detailKey) return this.renderDetail();
     const t = theme();
     const settings = this.view === "settings";
     const c = this.config;
     return v_flex().id("jira").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_mouse_down("left", (_e, cx) => { if (this.menu) { this.menu = null; cx.notify(); } })
-      .on_key_down((e, cx) => { if (e.key === "escape" && this.menu) { this.menu = null; cx.stop_propagation(); cx.notify(); } })
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.drag) { this.drag = null; this.over = null; cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.menu) { this.menu = null; cx.stop_propagation(); cx.notify(); }
+      })
+      .on_mouse_up("left", (_e, cx) => { if (this.drag) { this.drag = null; this.over = null; cx.notify(); } })
       .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child(settings ? "Jira · Réglages" : "Jira"))
         .child(div().flex_1())

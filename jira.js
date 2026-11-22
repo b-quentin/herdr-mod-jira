@@ -214,3 +214,12 @@ export function kanbanColumns(tickets, known, filter = []) {
   else if (filter.length) cols = cols.filter((c) => filter.includes(c.id));
   return cols;
 }
+
+// Moves a ticket to another status. This writes to Jira: only ever called after the user confirmed.
+// acli takes the status by its name, as Jira shows it.
+export function transitionArgs(key, statusName) {
+  if (!openArgs(key)) return null;
+  const name = String(statusName ?? "").trim();
+  if (!name) return null;
+  return ["jira", "workitem", "transition", "--key", key, "--status", name, "--yes"];
+}

@@ -312,3 +312,15 @@ test("kanbanColumns: the status filter narrows the columns", () => {
   assert.deepEqual(kanbanColumns([], known, ["@open"]).map((c) => c.id), ["1", "3"]);
   assert.deepEqual(kanbanColumns([], known, []).map((c) => c.id), ["1", "3", "10"]);
 });
+
+import { transitionArgs } from "./jira.js";
+test("transitionArgs: the key and the status name, confirmed (the user already said yes in the mod)", () => {
+  assert.deepEqual(transitionArgs("AD-5", "Terminé(e)"), ["jira", "workitem", "transition", "--key", "AD-5", "--status", "Terminé(e)", "--yes"]);
+  assert.deepEqual(transitionArgs("AD-5", "  En cours "), ["jira", "workitem", "transition", "--key", "AD-5", "--status", "En cours", "--yes"]);
+});
+test("transitionArgs refuses a bad key or an empty status", () => {
+  assert.equal(transitionArgs("--help", "Done"), null);
+  assert.equal(transitionArgs("AD-5", ""), null);
+  assert.equal(transitionArgs("AD-5", undefined), null);
+  assert.equal(transitionArgs("AD-5 --jql x", "Done"), null);
+});
