@@ -3,7 +3,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home } from "herdr";
 import * as fs from "fs/promises";
 import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
-import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit } from "./dev.js";
+import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
@@ -141,6 +141,7 @@ export default class Jira extends View {
       return r.stdout;
     };
     const named = (repo, list) => list.map((x) => ({ ...x, repo: repo.name }));
+    const withUrl = (repo, list) => named(repo, list).map((c) => ({ ...c, url: commitUrl(repo.host, repo.project, c.hash) }));
     cx.spawn(async (cx) => {
       const local = mapLimit(repos, 6, async (repo) => {
         try {
@@ -154,7 +155,7 @@ export default class Jira extends View {
           }
           if (!alive()) return;
           dev.branches.push(...named(repo, branches));
-          dev.commits = mergeCommits(dev.commits, named(repo, found));
+          dev.commits = mergeCommits(dev.commits, withUrl(repo, found));
           cx.notify();
         } catch (e) { dev.notes.push(`${repo.name} : ${first(e)}`); }
       });
@@ -184,17 +185,6 @@ export default class Jira extends View {
       if (!alive()) return;
       dev.state = "ok";
       cx.notify();
-    });
-  }
-
-  openMr(m, cx) {
-    cx.spawn(async () => {
-      try {
-        const r = await exec("glab", ["mr", "view", String(m.iid), "--web", "-R", repoFlag({ host: m.host, path: m.project })], { timeout: 20000 });
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-      } catch (e) {
-        notify({ title: `Impossible d'ouvrir la MR !${m.iid}`, body: String(e?.message ?? e), level: "error" });
-      }
     });
   }
 
@@ -235,7 +225,7 @@ export default class Jira extends View {
   // The repositories found under the folder go along: the dialog can't read this view's storage.
   async showTicket(key, cx) {
     if (this.config.reposRoot) {
-      const changed = this.scan.root !== this.config.reposRoot;
+      const changed = this.scan.root !== this.config.reposRoot || this.scan.repos.some((r) => r.project && !r.host); // an older scan lacks the GitLab host
       if (changed) await this.scanNow(cx); // nothing usable yet: wait for it
       else if (Date.now() - this.scan.at > SCAN_MAX_AGE) this.scanNow(cx); // the known repos do for now; a fresh scan follows
     }
@@ -372,11 +362,14 @@ export default class Jira extends View {
         const found = await scanRepos(list, root);
         const repos = await mapLimit(found, 8, async (r) => {
           let project = "";
+          let host = "";
           try {
             const o = await exec("git", ["remote", "get-url", "origin"], { cwd: r.path, timeout: 10000 });
-            project = o.code === 0 ? gitlabProject(o.stdout)?.path ?? "" : "";
+            const remote = o.code === 0 ? gitlabProject(o.stdout) : null;
+            project = remote?.path ?? "";
+            host = remote?.host ?? "";
           } catch { /* no origin: still searched for branches and commits */ }
-          return { ...r, project };
+          return { ...r, project, host };
         });
         this.scan = { at: Date.now(), root: this.config.reposRoot, repos };
         localStorage.setItem(SCAN_KEY, JSON.stringify(this.scan));
@@ -661,15 +654,16 @@ export default class Jira extends View {
       .when(dev.mrs.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Merge requests (${dev.mrs.length})`))
         .children(dev.mrs.map((m) => h_flex().id(`mr-${m.iid}`).gap(8).items_center().px(8).py(5).rounded(6).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
           .tooltip("Ouvrir la MR dans GitLab")
-          .on_click((_e, cx) => this.openMr(m, cx))
+          .on_click((_e, cx) => cx.open_url(m.url))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`!${m.iid}`))
           .child(div().flex_1().min_w(0).truncate().text_size(12).child(m.title))
           .child(repoChip(m))
           .when(m.draft, (x) => x.child(chip("brouillon", t.muted)))
           .child(chip(m.state === "opened" ? "ouverte" : m.state === "merged" ? "fusionnée" : m.state === "closed" ? "fermée" : m.state, mrColor(m)))))))
       .when(dev.commits.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Commits (${dev.commits.length})`))
-        .children(dev.commits.map((c) => h_flex().gap(8).items_center().px(8).py(4).rounded(6).bg(t.raised)
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(c.short))
+        .children(dev.commits.map((c) => h_flex().id(`commit-${c.hash}`).gap(8).items_center().px(8).py(4).rounded(6).bg(t.raised)
+          .when(Boolean(c.url), (x) => x.cursor_pointer().hover((y) => y.bg(t.hover)).tooltip("Ouvrir le commit dans GitLab").on_click((_e, cx) => cx.open_url(c.url)))
+          .child(div().flex_none().text_size(11).text_color(c.url ? t.accent : t.dim).child(c.short))
           .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.subject))
           .child(repoChip(c))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`${c.author} · ${shortDate(c.date).slice(0, 10)}`))))))

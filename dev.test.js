@@ -125,3 +125,11 @@ test("mapLimit: results in order, at most `limit` at a time", async () => {
   assert.ok(peak <= 2);
   assert.deepEqual(await mapLimit([], 3, async (n) => n), []);
 });
+
+import { commitUrl } from "./dev.js";
+test("commitUrl: the commit's page on GitLab", () => {
+  assert.equal(commitUrl("gitlab.com", "bquentin/apps/admiral", "ec5e0b4a1b2c"), "https://gitlab.com/bquentin/apps/admiral/-/commit/ec5e0b4a1b2c");
+  assert.equal(commitUrl("", "a/b", "abcdef1"), "");
+  assert.equal(commitUrl("gitlab.com", "", "abcdef1"), "");
+  assert.equal(commitUrl("gitlab.com", "a/b", "not a hash"), "");
+});

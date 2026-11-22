@@ -138,3 +138,8 @@ export async function mapLimit(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return out;
 }
+
+// The commit's page on GitLab; "" when the repository has no GitLab remote.
+export function commitUrl(host, project, hash) {
+  return host && project && /^[0-9a-f]{7,64}$/i.test(String(hash ?? "")) ? `https://${host}/${project}/-/commit/${hash}` : "";
+}
