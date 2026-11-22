@@ -59,7 +59,6 @@ export function gitlabProject(url) {
 
 const enc = (p) => encodeURIComponent(p.path);
 export const mrsPath = (p) => `projects/${enc(p)}/merge_requests?state=all&per_page=100&order_by=updated_at`;
-export const branchesPath = (p, key) => `projects/${enc(p)}/repository/branches?search=${encodeURIComponent(key)}&per_page=50`;
 
 export function parseMrs(raw, key) {
   const items = JSON.parse(raw);
@@ -67,24 +66,10 @@ export function parseMrs(raw, key) {
   const re = keyRegex(key);
   return items
     .filter((m) => re.test(m.source_branch ?? "") || re.test(m.title ?? "") || re.test(m.description ?? ""))
-    .map((m) => ({ iid: m.iid, title: m.title ?? "", state: m.state ?? "", url: m.web_url ?? "", branch: m.source_branch ?? "", author: m.author?.name ?? "", draft: Boolean(m.draft) }));
+    .map((m) => ({ iid: m.iid, title: m.title ?? "", state: m.state ?? "", url: m.web_url ?? "", branch: m.source_branch ?? "", author: m.author?.name ?? "", draft: Boolean(m.draft), ...mrProject(m.web_url) }));
 }
 
-export function parseRemoteBranches(raw) {
-  const items = JSON.parse(raw);
-  if (!Array.isArray(items)) throw new Error("unexpected glab output");
-  return items.map((b) => b?.name).filter(Boolean);
-}
 
-export function mergeBranches(branches, remoteNames) {
-  const byName = new Map(branches.map((b) => [b.name, { ...b }]));
-  for (const n of remoteNames) {
-    const b = byName.get(n) ?? { name: n, local: false, remote: false };
-    b.remote = true;
-    byName.set(n, b);
-  }
-  return [...byName.values()];
-}
 
 export function expandHome(path, home) {
   const p = String(path ?? "").trim();
@@ -93,23 +78,12 @@ export function expandHome(path, home) {
   return p;
 }
 
-// What the settings take for a GitLab project: a URL / ssh remote, or a plain "group/project" path.
-// A plain path has no host: glab then uses gitlab.com (or the host it is logged in to).
-export function parseGitlabInput(input) {
-  const s = String(input ?? "").trim();
-  if (!s) return null;
-  const url = gitlabProject(s);
-  if (url) return url;
-  const path = s.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-  return /^[\w.-]+(\/[\w.-]+)+$/.test(path) ? { host: null, path } : null;
-}
 
 // glab's -R: [HOST/]group/project
 export const repoFlag = (p) => (p.host ? `${p.host}/${p.path}` : p.path);
 
 // GitLab searches the title and the description; the branch name is matched by the caller (parseMrs).
 export const mrsSearchPath = (p, key) => `projects/${enc(p)}/merge_requests?state=all&search=${encodeURIComponent(key)}&per_page=50&order_by=updated_at`;
-export const mrCommitsPath = (p, iid) => `projects/${enc(p)}/merge_requests/${encodeURIComponent(iid)}/commits?per_page=30`;
 
 export function mergeMrs(...lists) {
   const seen = new Map();
@@ -117,9 +91,50 @@ export function mergeMrs(...lists) {
   return [...seen.values()].sort((a, b) => b.iid - a.iid);
 }
 
-// A merge request's commits as GitLab gives them, in the shape of parseCommits.
-export function parseGitlabCommits(raw) {
-  const items = JSON.parse(raw);
-  if (!Array.isArray(items)) throw new Error("unexpected glab output");
-  return items.map((c) => ({ hash: c.id ?? "", short: c.short_id ?? String(c.id ?? "").slice(0, 8), subject: c.title ?? "", author: c.author_name ?? "", date: c.created_at ?? "" })).filter((c) => c.hash);
+
+// "https://gitlab.com/group/sub/proj/-/merge_requests/12" -> { host, project: "group/sub/proj" }
+export function mrProject(url) {
+  const m = /^https?:\/\/([^/]+)\/(.+?)\/-\/merge_requests\/\d+/.exec(String(url ?? ""));
+  return m ? { host: m[1], project: m[2] } : { host: "", project: "" };
+}
+
+// The top-level group of each GitLab project: one group request covers all its subgroups.
+export function namespaces(projects) {
+  return [...new Set(projects.filter(Boolean).map((p) => p.split("/")[0]))];
+}
+export const groupSearchPath = (ns, key) => `groups/${encodeURIComponent(ns)}/merge_requests?state=all&search=${encodeURIComponent(key)}&per_page=50&order_by=updated_at`;
+export const groupRecentPath = (ns) => `groups/${encodeURIComponent(ns)}/merge_requests?state=all&per_page=100&order_by=updated_at`;
+
+// Keeps the merge requests that belong to one of these GitLab projects (a same key in another team's project is not ours).
+export function onlyProjects(mrs, projects) {
+  const ours = new Set(projects);
+  return mrs.filter((m) => ours.has(m.project));
+}
+
+// Finds the git repositories under `root` (any depth up to maxDepth): a folder holding a `.git` folder is one,
+// and is not searched further. `list(dir)` -> [{ name, isDir }] (may throw). Result: [{ path, name }], name relative to root.
+export async function scanRepos(list, root, maxDepth = 6) {
+  const base = root.replace(/\/+$/, "");
+  const found = [];
+  const walk = async (dir, rel, depth) => {
+    let entries;
+    try { entries = await list(dir); } catch { return; }
+    if (entries.some((e) => e.name === ".git" && e.isDir)) { found.push({ path: dir, name: rel || dir.split("/").pop() }); return; }
+    if (depth >= maxDepth) return;
+    for (const e of entries) {
+      if (!e.isDir || e.name.startsWith(".") || e.name === "node_modules") continue;
+      await walk(`${dir}/${e.name}`, rel ? `${rel}/${e.name}` : e.name, depth + 1);
+    }
+  };
+  await walk(base, "", 0);
+  return found.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Runs fn over items, `limit` at a time, results in order.
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); } };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }

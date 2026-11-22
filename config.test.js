@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig, saveConfig, addProject, removeProject } from "./config.js";
 
 const mem = (init = {}) => { const m = { ...init }; return { getItem: (k) => m[k] ?? null, setItem: (k, v) => { m[k] = v; }, m }; };
-const defaults = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0 };
+const defaults = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "" };
 
 test("loadConfig: defaults on empty storage", () => {
   assert.deepEqual(loadConfig(mem()), defaults);
@@ -91,18 +91,11 @@ test("toggleType adds then removes an issue type id", () => {
 });
 
 import { updateProject } from "./config.js";
-test("updateProject changes one project only; text is trimmed, labels deduped", () => {
+test("updateProject changes the labels of one project only; trimmed, deduped", () => {
   let c = addProject(loadConfig({ getItem: () => null }), "AD", []);
   c = addProject(c, "SAM", []);
-  const a = updateProject(c, "AD", { repo: "  ~/x/admiral  ", gitlab: " a/b ", labels: [" devops", "devops", ""] });
-  const ad = a.projects.find((p) => p.key === "AD");
-  assert.deepEqual([ad.repo, ad.gitlab, ad.labels], ["~/x/admiral", "a/b", ["devops"]]);
-  assert.equal(a.projects.find((p) => p.key === "SAM").repo, undefined);
-  assert.equal(updateProject(a, "AD", { repo: "" }).projects[0].repo, "");
-  assert.deepEqual(updateProject(a, "AD", { repo: "/z" }).projects[0].labels, ["devops"]);
-});
-test("addProject on a known key keeps its repo", () => {
-  let c = updateProject(addProject(loadConfig({ getItem: () => null }), "AD", []), "AD", { repo: "/r" });
-  c = addProject(c, "AD", ["devops"]);
-  assert.deepEqual(c.projects[0], { key: "AD", labels: ["devops"], repo: "/r" });
+  const a = updateProject(c, "AD", { labels: [" devops", "devops", ""] });
+  assert.deepEqual(a.projects.find((p) => p.key === "AD").labels, ["devops"]);
+  assert.deepEqual(a.projects.find((p) => p.key === "SAM").labels, []);
+  assert.deepEqual(updateProject(a, "AD", {}).projects[0].labels, ["devops"]);
 });

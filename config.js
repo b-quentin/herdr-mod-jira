@@ -1,7 +1,7 @@
 // The mod's settings. Pure: storage is passed in so `node --test` can run it.
 
 const KEY = "config";
-const DEFAULTS = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0 };
+const DEFAULTS = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0, reposRoot: "" };
 
 export function loadConfig(storage) {
   let saved = {};
@@ -45,15 +45,8 @@ export function toggleType(config, id) {
   return { ...config, types };
 }
 
-// Changes one followed project: labels (a list), repo (local clone) and gitlab (group/project or URL). Text is trimmed.
+// Changes the labels of one followed project (a list; trimmed, deduped).
 export function updateProject(config, key, patch) {
-  const projects = config.projects.map((p) => {
-    if (p.key !== key) return p;
-    const next = { ...p };
-    if (patch.labels) next.labels = [...new Set(patch.labels.map((l) => String(l).trim()).filter(Boolean))];
-    if (patch.repo !== undefined) next.repo = String(patch.repo).trim();
-    if (patch.gitlab !== undefined) next.gitlab = String(patch.gitlab).trim();
-    return next;
-  });
+  const projects = config.projects.map((p) => (p.key !== key || !patch.labels ? p : { ...p, labels: [...new Set(patch.labels.map((l) => String(l).trim()).filter(Boolean))] }));
   return { ...config, projects };
 }
