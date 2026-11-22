@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig, saveConfig, addProject, removeProject } from "./config.js";
 
 const mem = (init = {}) => { const m = { ...init }; return { getItem: (k) => m[k] ?? null, setItem: (k, v) => { m[k] = v; }, m }; };
-const defaults = { projects: [], selected: null, statuses: [], sprint: "@active", mine: true, refreshMinutes: 0 };
+const defaults = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0 };
 
 test("loadConfig: defaults on empty storage", () => {
   assert.deepEqual(loadConfig(mem()), defaults);
@@ -78,4 +78,14 @@ test('toggleStatus: "@open" replaces specific statuses, and a specific one repla
   assert.deepEqual(toggleStatus(open, "10010").statuses, ["10010"]);
   assert.deepEqual(toggleStatus(open, "@open").statuses, []);
   assert.deepEqual(c.statuses, ["3", "10"]);
+});
+
+import { toggleType } from "./config.js";
+test("toggleType adds then removes an issue type id", () => {
+  const c = loadConfig({ getItem: () => null });
+  assert.deepEqual(c.types, []);
+  const a = toggleType(c, "10001");
+  assert.deepEqual(a.types, ["10001"]);
+  assert.deepEqual(toggleType(a, "10012").types, ["10001", "10012"]);
+  assert.deepEqual(toggleType(a, "10001").types, []);
 });

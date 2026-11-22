@@ -10,13 +10,14 @@ export function buildJql(f, sprintSupported) {
   // "@open": every status except the done category (id 3, the same in every project and language).
   if (f.statuses?.includes(OPEN)) where.push("statusCategory != 3");
   else if (f.statuses?.length) where.push(`status in (${f.statuses.map(q).join(", ")})`);
+  if (f.types?.length) where.push(`issuetype in (${f.types.map(q).join(", ")})`);
   if (sprintSupported && f.sprint) where.push(f.sprint === "@active" ? "sprint in openSprints()" : `sprint = ${q(f.sprint)}`);
   if (f.mine) where.push("assignee = currentUser()");
   return `${where.join(" AND ")} ORDER BY updated DESC`;
 }
 
 export function searchArgs(f, sprintSupported) {
-  const fields = ["key", "summary", "status", "assignee", "labels", ...(sprintSupported ? ["sprint"] : [])];
+  const fields = ["key", "summary", "status", "issuetype", "assignee", "labels", ...(sprintSupported ? ["sprint"] : [])];
   return ["jira", "workitem", "search", "--jql", buildJql(f, sprintSupported), "--json", "--limit", "50", "--fields", fields.join(",")];
 }
 
@@ -32,11 +33,28 @@ export function parseTickets(raw) {
       status: f.status?.name ?? "",
       statusId: f.status?.id ?? "",
       statusCategory: f.status?.statusCategory?.key ?? "",
+      typeId: f.issuetype?.id ?? "",
+      type: f.issuetype?.name ?? "",
+      typeLevel: f.issuetype?.hierarchyLevel ?? 0,
       assignee: f.assignee?.displayName ?? null,
       labels: Array.isArray(f.labels) ? f.labels : [],
       sprints: Array.isArray(f.sprint) ? f.sprint.map((s) => s?.name).filter(Boolean) : [],
     };
   });
+}
+
+// The project's issue types as seen in tickets: { id, name, level }, epics (highest level) first, sub-tasks last.
+// Names are translated and differ per project, so the filter goes by id.
+const byLevel = (list) => list.map((s, i) => [s, i]).sort(([a, i], [b, j]) => b.level - a.level || i - j).map(([s]) => s);
+export function typeList(tickets) {
+  const seen = new Map();
+  for (const t of tickets) if (t.typeId && !seen.has(t.typeId)) seen.set(t.typeId, { id: t.typeId, name: t.type, level: t.typeLevel ?? 0 });
+  return byLevel([...seen.values()]);
+}
+export function mergeTypes(known, found) {
+  const all = new Map(known.map((s) => [s.id, s]));
+  for (const s of found) all.set(s.id, s);
+  return byLevel([...all.values()]);
 }
 
 export function sprintNames(tickets) {
@@ -69,7 +87,7 @@ export function mergeStatuses(known, found) {
 
 // acli can't list a project's workflow statuses: read them off up to 200 of its tickets.
 export function discoverArgs(project) {
-  return ["jira", "workitem", "search", "--jql", `project = ${q(project)} ORDER BY updated DESC`, "--json", "--limit", "200", "--fields", "status"];
+  return ["jira", "workitem", "search", "--jql", `project = ${q(project)} ORDER BY updated DESC`, "--json", "--limit", "200", "--fields", "status,issuetype"];
 }
 
 export function projectsArgs() {

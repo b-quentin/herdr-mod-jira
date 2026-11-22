@@ -1,7 +1,7 @@
 // The mod's settings. Pure: storage is passed in so `node --test` can run it.
 
 const KEY = "config";
-const DEFAULTS = { projects: [], selected: null, statuses: [], sprint: "@active", mine: true, refreshMinutes: 0 };
+const DEFAULTS = { projects: [], selected: null, statuses: [], types: [], sprint: "@active", mine: true, refreshMinutes: 0 };
 
 export function loadConfig(storage) {
   let saved = {};
@@ -29,7 +29,7 @@ export function addProject(config, key, labels) {
 export function removeProject(config, key) {
   const projects = config.projects.filter((p) => p.key !== key);
   const selected = config.selected === key ? projects[0]?.key ?? null : config.selected;
-  return { ...config, projects, selected, statuses: selected === config.selected ? config.statuses : [] };
+  return { ...config, projects, selected, statuses: selected === config.selected ? config.statuses : [], types: selected === config.selected ? config.types : [] };
 }
 
 // "@open" and specific statuses exclude each other: picking one replaces the other.
@@ -38,4 +38,9 @@ export function toggleStatus(config, name) {
   if (on) return { ...config, statuses: config.statuses.filter((s) => s !== name) };
   if (name === "@open") return { ...config, statuses: ["@open"] };
   return { ...config, statuses: [...config.statuses.filter((s) => s !== "@open"), name] };
+}
+
+export function toggleType(config, id) {
+  const types = config.types.includes(id) ? config.types.filter((t) => t !== id) : [...config.types, id];
+  return { ...config, types };
 }

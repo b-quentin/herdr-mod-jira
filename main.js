@@ -1,13 +1,14 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props } from "herdr";
-import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
-import { loadConfig, saveConfig, addProject, removeProject, toggleStatus } from "./config.js";
+import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
+import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
 const cacheKey = (project) => `cache:${project}`;
 const sprintsKey = (project) => `sprints:${project}`;
 const statusesKey = (project) => `statuses:${project}`;
+const typesKey = (project) => `types:${project}`;
 const PROJECTS_KEY = "projects:list";
 const REFRESH_CHOICES = [[0, "Désactivé"], [5, "5 min"], [15, "15 min"]];
 
@@ -29,6 +30,7 @@ export default class Jira extends View {
     this.menu = null; // null | "project" | "sprint"
     this.knownSprints = this.readSprints(this.config.selected);
     this.knownStatuses = this.readStatuses(this.config.selected);
+    this.knownTypes = this.readTypes(this.config.selected);
     // Projects Jira says the user can see, for the settings: the last list is shown while a new one loads.
     try { this.available = JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? "[]"); } catch { this.available = []; }
     this.availableState = "idle"; // idle | loading | ok | error
@@ -117,6 +119,19 @@ export default class Jira extends View {
     try { return JSON.parse(localStorage.getItem(statusesKey(project)) ?? "[]").filter((s) => s?.id); } catch { return []; }
   }
 
+  readTypes(project) {
+    if (!project) return [];
+    try { return JSON.parse(localStorage.getItem(typesKey(project)) ?? "[]").filter((s) => s?.id); } catch { return []; }
+  }
+
+  addTypes(project, found) {
+    if (this.config.selected !== project) return;
+    const merged = mergeTypes(this.knownTypes, found);
+    if (JSON.stringify(merged) === JSON.stringify(this.knownTypes)) return;
+    this.knownTypes = merged;
+    localStorage.setItem(typesKey(project), JSON.stringify(merged));
+  }
+
   addStatuses(project, found) {
     if (this.config.selected !== project) return;
     const merged = mergeStatuses(this.knownStatuses, found);
@@ -132,7 +147,11 @@ export default class Jira extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await exec("acli", discoverArgs(project), { timeout: 60000 });
-        if (r.code === 0) this.addStatuses(project, statusList(parseTickets(r.stdout)));
+        if (r.code === 0) {
+          const found = parseTickets(r.stdout);
+          this.addStatuses(project, statusList(found));
+          this.addTypes(project, typeList(found));
+        }
         else this.discovered = null;
       } catch { this.discovered = null; }
       cx.notify();
@@ -148,6 +167,7 @@ export default class Jira extends View {
       this.tickets = this.readCache(config.selected);
       this.knownSprints = this.readSprints(config.selected);
       this.knownStatuses = this.readStatuses(config.selected);
+      this.knownTypes = this.readTypes(config.selected);
       this.status = "idle";
     }
     if (!keepMenu) this.menu = null;
@@ -172,7 +192,7 @@ export default class Jira extends View {
   filters() {
     const p = this.config.projects.find((x) => x.key === this.config.selected);
     if (!p) return null;
-    return { project: p.key, labels: p.labels, statuses: this.config.statuses, sprint: this.config.sprint, mine: this.config.mine };
+    return { project: p.key, labels: p.labels, statuses: this.config.statuses, types: this.config.types, sprint: this.config.sprint, mine: this.config.mine };
   }
 
   // One request at a time. A site without the sprint field is retried once without it.
@@ -200,6 +220,7 @@ export default class Jira extends View {
               }
               this.status = "ok";
               this.addStatuses(project, statusList(tickets));
+              this.addTypes(project, typeList(tickets));
               this.discover(project, cx);
             }
             return;
@@ -244,6 +265,7 @@ export default class Jira extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); this.openTicket(tk.key, cx); })
           .child(svg("mods/jira/open.svg").size(14))))
       .child(h_flex().gap(8).text_size(11).text_color(t.dim)
+        .when(Boolean(tk.type), (e) => e.child(div().child(tk.type)))
         .child(div().child(tk.assignee ?? "Non assigné"))
         .children(tk.labels.map((l) => div().px(5).rounded(4).bg(t.raised).child(l))));
   }
@@ -283,10 +305,14 @@ export default class Jira extends View {
     const nameOf = (id) => (id === OPEN ? "Tous sauf terminés" : this.knownStatuses.find((x) => x.id === id)?.name ?? id);
     const statusOptions = [[OPEN, "Tous sauf terminés"], ...this.knownStatuses.map((x) => [x.id, x.name]), ...c.statuses.filter((id) => id !== OPEN && !this.knownStatuses.some((x) => x.id === id)).map((id) => [id, id])];
     const statusLabel = c.statuses.length === 0 ? "Tous les statuts" : c.statuses.length === 1 ? nameOf(c.statuses[0]) : `${c.statuses.length} statuts`;
+    const tnameOf = (id) => this.knownTypes.find((x) => x.id === id)?.name ?? id;
+    const typeOptions = [...this.knownTypes.map((x) => [x.id, x.name]), ...c.types.filter((id) => !this.knownTypes.some((x) => x.id === id)).map((id) => [id, id])];
+    const typeLabel = c.types.length === 0 ? "Tous les types" : c.types.length === 1 ? tnameOf(c.types[0]) : `${c.types.length} types`;
     return h_flex().flex_none().px(12).py(8).gap(8).items_start().flex_wrap().border_b(1).border_color(t.border)
-      .child(this.dropdown("project", c.selected ?? "Projet", c.projects.map((p) => [p.key, p.key]), c.selected, t, (key, cx) => this.update({ ...c, selected: key, sprint: "@active", statuses: [] }, cx)))
+      .child(this.dropdown("project", c.selected ?? "Projet", c.projects.map((p) => [p.key, p.key]), c.selected, t, (key, cx) => this.update({ ...c, selected: key, sprint: "@active", statuses: [], types: [] }, cx)))
       .when(this.sprintSupported, (e) => e.child(this.dropdown("sprint", sprintLabel, sprintOptions, c.sprint, t, (v, cx) => this.update({ ...c, sprint: v }, cx))))
       .child(this.dropdown("status", statusLabel, statusOptions, c.statuses, t, (id, cx) => this.update(toggleStatus(c, id), cx, id !== OPEN), true))
+      .child(this.dropdown("type", typeLabel, typeOptions, c.types, t, (id, cx) => this.update(toggleType(c, id), cx, true), true))
       .child(this.button("mine", c.mine ? "Mes tickets" : "Tous les tickets", t, (_e, cx) => this.update({ ...c, mine: !c.mine }, cx), c.mine));
   }
 

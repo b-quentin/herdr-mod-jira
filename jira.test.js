@@ -44,7 +44,7 @@ const real = JSON.stringify([
 ]);
 test("parseTickets: null assignee, no labels, no sprint field", () => {
   const [t] = parseTickets(real);
-  assert.deepEqual(t, { key: "AD-1", summary: "Un", status: "Terminé(e)", statusId: "", statusCategory: "done", assignee: null, labels: [], sprints: [] });
+  assert.deepEqual(t, { key: "AD-1", summary: "Un", status: "Terminé(e)", statusId: "", statusCategory: "done", typeId: "", type: "", typeLevel: 0, assignee: null, labels: [], sprints: [] });
 });
 test("parseTickets: sprints and assignee", () => {
   const t = parseTickets(real)[1];
@@ -92,7 +92,7 @@ test("mergeStatuses: union by id, later name and category win, still ordered", (
 });
 test("discoverArgs: whole project, status only, 200 max", () => {
   const a = discoverArgs("AD");
-  assert.deepEqual(a, ["jira", "workitem", "search", "--jql", 'project = "AD" ORDER BY updated DESC', "--json", "--limit", "200", "--fields", "status"]);
+  assert.deepEqual(a, ["jira", "workitem", "search", "--jql", 'project = "AD" ORDER BY updated DESC', "--json", "--limit", "200", "--fields", "status,issuetype"]);
 });
 test("parseTickets: status id is read", () => {
   assert.equal(parseTickets(real)[1].statusId, "10000");
@@ -222,4 +222,24 @@ test("shortDate: day/month/year hour:minute, empty when unknown", () => {
   assert.equal(shortDate("2026-11-20T18:18:08.985+0100"), "20/11/2026 18:18");
   assert.equal(shortDate(null), "");
   assert.equal(shortDate("n'importe quoi"), "");
+});
+
+import { typeList, mergeTypes } from "./jira.js";
+test("buildJql: issue types by id", () => {
+  assert.match(buildJql({ ...base, types: ["10001", "10012"] }, true), /issuetype in \("10001", "10012"\)/);
+  assert.doesNotMatch(buildJql({ ...base, types: [] }, true), /issuetype/);
+  assert.doesNotMatch(buildJql(base, true), /issuetype/);
+});
+test("searchArgs asks for the issue type", () => {
+  assert.ok(searchArgs(base, true).at(-1).split(",").includes("issuetype"));
+});
+test("parseTickets reads the issue type", () => {
+  const [t] = parseTickets(JSON.stringify([{ key: "A-1", fields: { issuetype: { id: "10001", name: "Epic", hierarchyLevel: 1 } } }]));
+  assert.deepEqual([t.typeId, t.type, t.typeLevel], ["10001", "Epic", 1]);
+});
+test("typeList: by id, epics first, sub-tasks last; mergeTypes keeps known ones", () => {
+  const mk = (typeId, type, typeLevel) => ({ typeId, type, typeLevel });
+  const list = typeList([mk("2", "Tâche", 0), mk("3", "Subtask", -1), mk("1", "Epic", 1), mk("2", "Tâche", 0), mk("", "", 0)]);
+  assert.deepEqual(list.map((x) => x.id), ["1", "2", "3"]);
+  assert.deepEqual(mergeTypes(list, [{ id: "9", name: "Story", level: 0 }]).map((x) => x.id), ["1", "2", "9", "3"]);
 });
