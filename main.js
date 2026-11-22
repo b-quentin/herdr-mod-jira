@@ -661,12 +661,17 @@ export default class Jira extends View {
           .when(m.draft, (x) => x.child(chip("brouillon", t.muted)))
           .child(chip(m.state === "opened" ? "ouverte" : m.state === "merged" ? "fusionnée" : m.state === "closed" ? "fermée" : m.state, mrColor(m)))))))
       .when(dev.commits.length > 0, (e) => e.child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Commits (${dev.commits.length})`))
-        .children(dev.commits.map((c) => h_flex().id(`commit-${c.hash}`).gap(8).items_center().px(8).py(4).rounded(6).bg(t.raised)
-          .when(Boolean(c.url), (x) => x.cursor_pointer().hover((y) => y.bg(t.hover)).tooltip("Ouvrir le commit dans GitLab").on_click((_e, cx) => cx.open_url(c.url)))
-          .child(div().flex_none().text_size(11).text_color(c.url ? t.accent : t.dim).child(c.short))
+        .children(dev.commits.map((c) => h_flex().gap(8).items_center().px(8).py(2).rounded(6).bg(t.raised)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(c.short))
           .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.subject))
           .child(repoChip(c))
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(`${c.author} · ${shortDate(c.date).slice(0, 10)}`))))))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(`${c.author} · ${shortDate(c.date).slice(0, 10)}`))
+          .child(c.url
+            ? div().id(`commit-open-${c.hash}`).flex_none().size(22).flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Ouvrir le commit dans GitLab")
+              .on_click((_e, cx) => cx.open_url(c.url))
+              .child(svg("mods/jira/open.svg").size(14))
+            : div().flex_none().size(22))))))
       .children(dev.notes.map((n) => div().text_size(11).text_color(t.muted).child(n)));
   }
 
