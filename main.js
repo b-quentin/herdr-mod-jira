@@ -548,10 +548,13 @@ export default class Jira extends View {
     const p = this.editedProject();
     const label = (text) => div().text_size(11).text_color(t.dim).child(text);
     const hint = (text) => div().text_size(11).text_color(t.muted).child(text);
+    // Name and numeric id come from the list of Jira projects (loaded when the settings open).
+    const info = p ? this.available.find((x) => x.key === p.key) : null;
     return v_flex().gap(10)
       .child(h_flex().gap(8).items_start().flex_wrap()
         .child(this.dropdown("sproject", p?.key ?? "Aucun projet", c.projects.map((x) => [x.key, x.key]), p?.key, t, (key, cx) => this.chooseProject(key, cx)))
         .child(this.button("add-toggle", "+ Ajouter un projet", t, (_e, cx) => { this.adding = !this.adding; this.menu = null; cx.notify(); }, this.adding)))
+      .when(!this.adding && Boolean(p) && Boolean(info), (e) => e.child(div().text_size(12).text_color(t.muted).child(`${info.name}${info.name ? " · " : ""}ID Jira ${info.id}`)))
       .when(this.adding, (e) => e.child(v_flex().gap(8)
         .child(this.availableProjects(t))
         .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
