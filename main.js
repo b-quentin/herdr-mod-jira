@@ -45,7 +45,7 @@ export default class Jira extends View {
     this.discovered = null; // the project whose statuses were looked up this session
     this.handle = cx.focus_handle();
     // The settings: a tab (projects | general), the project being edited, and its fields.
-    this.settingsTab = "projects";
+    this.settingsTab = "general";
     this.settingsProject = this.config.selected;
     this.adding = false;
     this.pLabels = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
@@ -526,7 +526,7 @@ export default class Jira extends View {
   settings(t) {
     const tab = (id, label) => this.button(`tab-${id}`, label, t, (_e, cx) => { this.settingsTab = id; this.menu = null; cx.notify(); }, this.settingsTab === id);
     return v_flex().id("jira-settings").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10)
-      .child(h_flex().gap(6).child(tab("projects", "Projets")).child(tab("general", "Général")))
+      .child(h_flex().gap(6).child(tab("general", "Général")).child(tab("projects", "Projets")))
       .child(this.settingsTab === "projects" ? this.projectsTab(t) : this.generalTab(t));
   }
 
@@ -547,6 +547,7 @@ export default class Jira extends View {
     const c = this.config;
     const p = this.editedProject();
     const label = (text) => div().text_size(11).text_color(t.dim).child(text);
+    const hint = (text) => div().text_size(11).text_color(t.muted).child(text);
     return v_flex().gap(10)
       .child(h_flex().gap(8).items_start().flex_wrap()
         .child(this.dropdown("sproject", p?.key ?? "Aucun projet", c.projects.map((x) => [x.key, x.key]), p?.key, t, (key, cx) => this.chooseProject(key, cx)))
@@ -560,8 +561,10 @@ export default class Jira extends View {
       .when(!this.adding && !p, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet suivi. Ajoutes-en un.")))
       .when(!this.adding && Boolean(p), (e) => e.child(v_flex().gap(8)
         .child(label(`Libellés de ${p.key}`)).child(this.field(this.pLabels, t))
-        .child(label("Dépôt GitLab (MRs, branches distantes)")).child(this.field(this.pGitlab, t))
         .child(label("Dépôt local (commits, branches locales)")).child(this.field(this.pRepo, t))
+        .child(hint("Le plus simple : indique seulement le dépôt local. Le dépôt GitLab (MRs, branches distantes) est alors déduit automatiquement de son remote git, sans rien renseigner de plus."))
+        .child(label("Dépôt GitLab (MRs, branches distantes)")).child(this.field(this.pGitlab, t))
+        .child(hint("Facultatif si le dépôt local est renseigné. À remplir seul si tu n'as pas de clone sur cette machine : groupe/projet ou URL du dépôt, tu verras alors les MRs et les branches distantes, mais pas les commits locaux."))
         .child(h_flex().gap(8)
           .child(this.button("save-project", "Enregistrer", t, (_e, cx) => this.saveProject(cx), true))
           .child(div().flex_1())
