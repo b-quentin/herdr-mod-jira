@@ -91,3 +91,70 @@ export function openArgs(key) {
   if (typeof key !== "string" || !/^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(key)) return null;
   return ["jira", "workitem", "view", key, "--web"];
 }
+
+// The whole sheet of one ticket (the list only asks for a few fields).
+export function detailArgs(key, sprintSupported) {
+  if (!openArgs(key)) return null;
+  const fields = ["summary", "status", "issuetype", "assignee", "reporter", "priority", "labels", "created", "updated", "description", ...(sprintSupported ? ["sprint"] : [])];
+  return ["jira", "workitem", "view", key, "--json", "--fields", fields.join(",")];
+}
+
+const inline = (n) => {
+  if (n.type === "text") return n.text ?? "";
+  if (n.type === "hardBreak") return "\n";
+  if (n.type === "mention") return n.attrs?.text ?? "";
+  if (n.type === "emoji") return n.attrs?.text ?? n.attrs?.shortName ?? "";
+  if (n.type === "inlineCard") return n.attrs?.url ?? "";
+  return (n.content ?? []).map(inline).join("");
+};
+const indent = (s, pad) => s.split("\n").map((l, i) => (i ? pad + l : l)).join("\n");
+const list = (n, mark) => (n.content ?? []).map((li, i) => {
+  const parts = (li.content ?? []).map(block).filter(Boolean);
+  return `${mark(i)}${indent(parts.join("\n"), "  ")}`;
+}).join("\n");
+function block(n) {
+  switch (n.type) {
+    case "heading": return inline(n);
+    case "rule": return "---";
+    case "bulletList": return list(n, () => "• ");
+    case "orderedList": return list(n, (i) => `${i + 1}. `);
+    case "blockquote": return (n.content ?? []).map(block).join("\n\n").split("\n").map((l) => `> ${l}`.trimEnd()).join("\n");
+    case "codeBlock": case "paragraph": return inline(n);
+    default: return n.content?.some((c) => c.type !== "text") ? (n.content ?? []).map(block).join("\n\n") : inline(n);
+  }
+}
+
+// Jira's description is a tree (Atlassian Document Format): flattened to text, blocks separated by a blank line.
+export function adfToText(doc) {
+  if (typeof doc === "string") return doc;
+  if (!doc || typeof doc !== "object") return "";
+  return (doc.content ?? []).map(block).join("\n\n").trim();
+}
+
+export function parseDetail(raw) {
+  let it = JSON.parse(raw);
+  if (Array.isArray(it)) it = it[0];
+  if (!it?.key) throw new Error("unexpected acli output");
+  const f = it.fields ?? {};
+  return {
+    key: it.key,
+    summary: f.summary ?? "",
+    status: f.status?.name ?? "",
+    statusCategory: f.status?.statusCategory?.key ?? "",
+    type: f.issuetype?.name ?? "",
+    assignee: f.assignee?.displayName ?? null,
+    reporter: f.reporter?.displayName ?? null,
+    priority: f.priority?.name ?? null,
+    labels: Array.isArray(f.labels) ? f.labels : [],
+    sprints: Array.isArray(f.sprint) ? f.sprint.map((s) => s?.name).filter(Boolean) : [],
+    created: f.created ?? null,
+    updated: f.updated ?? null,
+    description: adfToText(f.description),
+  };
+}
+
+// "2026-11-20T18:18:08.985+0100" -> "20/11/2026 18:18" (as written by Jira, no time zone conversion).
+export function shortDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(iso ?? ""));
+  return m ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}` : "";
+}

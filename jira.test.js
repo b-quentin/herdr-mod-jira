@@ -147,3 +147,79 @@ test("openArgs: anything that isn't a ticket key is refused (no flag injection)"
   assert.equal(openArgs(""), null);
   assert.equal(openArgs(undefined), null);
 });
+
+import { detailArgs, adfToText, parseDetail } from "./jira.js";
+
+test("detailArgs: the full sheet of one ticket, sprint only if the site has it", () => {
+  const a = detailArgs("AD-1", true);
+  assert.deepEqual(a.slice(0, 4), ["jira", "workitem", "view", "AD-1"]);
+  assert.ok(a.includes("--json"));
+  const fields = a[a.indexOf("--fields") + 1].split(",");
+  for (const f of ["summary", "status", "description", "reporter", "priority", "created", "updated", "labels", "sprint"]) assert.ok(fields.includes(f), f);
+  assert.ok(!detailArgs("AD-1", false)[detailArgs("AD-1", false).indexOf("--fields") + 1].split(",").includes("sprint"));
+});
+test("detailArgs: refuses anything that isn't a ticket key", () => {
+  assert.equal(detailArgs("--help", true), null);
+  assert.equal(detailArgs(undefined, true), null);
+});
+
+const doc = (...content) => ({ type: "doc", version: 1, content });
+const p = (...c) => ({ type: "paragraph", content: c });
+const tx = (text, marks) => ({ type: "text", text, ...(marks ? { marks } : {}) });
+
+test("adfToText: paragraphs, headings and inline code", () => {
+  const d = doc(p(tx("Hello "), tx("code", [{ type: "code" }])), { type: "heading", attrs: { level: 2 }, content: [tx("À faire")] });
+  assert.equal(adfToText(d), "Hello code\n\nÀ faire");
+});
+test("adfToText: bullet and ordered lists", () => {
+  const li = (s) => ({ type: "listItem", content: [p(tx(s))] });
+  const d = doc({ type: "bulletList", content: [li("a"), li("b")] }, { type: "orderedList", content: [li("x"), li("y")] });
+  assert.equal(adfToText(d), "• a\n• b\n\n1. x\n2. y");
+});
+test("adfToText: code block, quote, rule, line break, mention", () => {
+  const d = doc(
+    { type: "codeBlock", content: [tx("a\nb")] },
+    { type: "blockquote", content: [p(tx("cité"))] },
+    { type: "rule" },
+    p(tx("l1"), { type: "hardBreak" }, tx("l2 "), { type: "mention", attrs: { text: "@Ann" } }),
+  );
+  assert.equal(adfToText(d), "a\nb\n\n> cité\n\n---\n\nl1\nl2 @Ann");
+});
+test("adfToText: unknown nodes keep their text; empty or missing is empty", () => {
+  assert.equal(adfToText(doc({ type: "panel", content: [p(tx("dans un panneau"))] })), "dans un panneau");
+  assert.equal(adfToText(null), "");
+  assert.equal(adfToText(undefined), "");
+  assert.equal(adfToText("texte brut"), "texte brut");
+});
+
+test("parseDetail: reads the sheet of one ticket", () => {
+  const raw = JSON.stringify({ key: "AD-1", fields: {
+    summary: "S", status: { name: "En cours", statusCategory: { key: "indeterminate" } }, issuetype: { name: "Tâche" },
+    assignee: { displayName: "Ann" }, reporter: { displayName: "Bob" }, priority: { name: "Medium" }, labels: ["devops"],
+    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100",
+    sprint: [{ name: "Sprint 1" }], description: doc(p(tx("Desc"))) } });
+  assert.deepEqual(parseDetail(raw), { key: "AD-1", summary: "S", status: "En cours", statusCategory: "indeterminate", type: "Tâche",
+    assignee: "Ann", reporter: "Bob", priority: "Medium", labels: ["devops"], sprints: ["Sprint 1"],
+    created: "2026-11-20T18:18:08.985+0100", updated: "2026-11-21T10:00:00.000+0100", description: "Desc" });
+});
+test("parseDetail: tolerates missing fields; acli may wrap the result in an array", () => {
+  const d = parseDetail(JSON.stringify([{ key: "AD-2", fields: { summary: "X" } }]));
+  assert.equal(d.key, "AD-2");
+  assert.equal(d.assignee, null);
+  assert.equal(d.reporter, null);
+  assert.equal(d.priority, null);
+  assert.deepEqual(d.labels, []);
+  assert.deepEqual(d.sprints, []);
+  assert.equal(d.description, "");
+});
+test("parseDetail: throws on output that isn't a ticket", () => {
+  assert.throws(() => parseDetail("[]"));
+  assert.throws(() => parseDetail("not json"));
+});
+
+import { shortDate } from "./jira.js";
+test("shortDate: day/month/year hour:minute, empty when unknown", () => {
+  assert.equal(shortDate("2026-11-20T18:18:08.985+0100"), "20/11/2026 18:18");
+  assert.equal(shortDate(null), "");
+  assert.equal(shortDate("n'importe quoi"), "");
+});

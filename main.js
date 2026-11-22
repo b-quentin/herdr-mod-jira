@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify } from "herdr";
-import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, discoverArgs, projectsArgs, parseProjects, openArgs, classifyError, OPEN } from "./jira.js";
+import { exec, theme, checking, notify, openOverlay, closeOverlay, props } from "herdr";
+import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
@@ -13,6 +13,9 @@ const REFRESH_CHOICES = [[0, "Désactivé"], [5, "5 min"], [15, "15 min"]];
 
 export default class Jira extends View {
   init(_props, cx) {
+    // Opened as a dialog with { ticket }: shows that ticket's sheet and nothing else.
+    const given = props();
+    if (given?.ticket) return this.initDetail(given, cx);
     this.config = loadConfig(localStorage);
     this.sprintSupported = localStorage.getItem(SPRINT_KEY) !== "false";
     this.status = "idle"; // idle | loading | ok | auth | missing | error
@@ -42,6 +45,33 @@ export default class Jira extends View {
       if (m > 0 && Date.now() - this.fetchedAt >= m * 60000) this.fetch(cx);
     });
     if (this.config.selected && !checking()) this.fetch(cx);
+  }
+
+  initDetail(props, cx) {
+    this.detailKey = props.ticket;
+    this.overlay = props.overlay;
+    this.detail = null;
+    this.detailState = "loading"; // loading | ok | auth | error
+    this.detailError = "";
+    const args = detailArgs(props.ticket, props.sprint !== false);
+    if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; return; }
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("acli", args, { timeout: 60000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        this.detail = parseDetail(r.stdout);
+        this.detailState = "ok";
+      } catch (e) {
+        this.detailState = classifyError(e?.message) === "auth" ? "auth" : "error";
+        this.detailError = String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+  }
+
+  // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
+  showTicket(key) {
+    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported } });
   }
 
   readSprints(project) {
@@ -203,7 +233,8 @@ export default class Jira extends View {
 
   row(tk, t) {
     const color = tk.statusCategory === "done" ? t.done : tk.statusCategory === "indeterminate" ? t.working : t.idle;
-    return v_flex().id(`tk-${tk.key}`).flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).hover((s) => s.bg(t.hover))
+    return v_flex().id(`tk-${tk.key}`).flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).hover((s) => s.bg(t.hover)).cursor_pointer()
+      .on_click((_e, _cx) => this.showTicket(tk.key))
       .child(h_flex().gap(8).items_center()
         .child(div().flex_none().text_size(12).text_color(t.dim).child(tk.key))
         .child(div().flex_1().min_w(0).truncate().child(tk.summary))
@@ -296,7 +327,49 @@ export default class Jira extends View {
         this.button(`refresh-${m}`, text, t, (_e, cx) => this.update({ ...c, refreshMinutes: m }, cx), c.refreshMinutes === m))));
   }
 
+  metaRow(t, label, value) {
+    return h_flex().gap(10).text_size(12)
+      .child(div().flex_none().w(96).text_color(t.dim).child(label))
+      .child(div().flex_1().min_w(0).text_color(t.foreground).child(value));
+  }
+
+  renderDetail() {
+    const t = theme();
+    const d = this.detail;
+    const shell = (...kids) => v_flex().id("jira-detail").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).children(kids);
+    const head = h_flex().flex_none().h(40).px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(div().text_size(12).text_color(t.dim).child(d ? `${d.key}${d.type ? ` · ${d.type}` : ""}` : this.detailKey))
+      .child(div().flex_1())
+      .child(this.button("detail-close", "Fermer", t, () => closeOverlay(this.overlay)));
+    if (this.detailState !== "ok") {
+      const msg = this.detailState === "loading" ? this.message(t, "Chargement…")
+        : this.detailState === "auth" ? this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login")
+        : this.message(t, "Impossible de lire le ticket", this.detailError);
+      return shell(head, msg);
+    }
+    const color = d.statusCategory === "done" ? t.done : d.statusCategory === "indeterminate" ? t.working : t.idle;
+    const rows = [
+      ["Assigné à", d.assignee ?? "Non assigné"], ["Rapporteur", d.reporter ?? "—"], ["Priorité", d.priority ?? "—"],
+      ...(d.sprints.length ? [["Sprint", d.sprints.join(", ")]] : []),
+      ["Libellés", d.labels.length ? d.labels.join(", ") : "—"],
+      ["Créé le", shortDate(d.created) || "—"], ["Mis à jour le", shortDate(d.updated) || "—"],
+    ];
+    return shell(head,
+      v_flex().id("detail-body").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(12)
+        .child(h_flex().gap(10).items_start()
+          .child(div().flex_1().min_w(0).text_size(16).font_semibold().child(d.summary))
+          .child(div().flex_none().px(6).py(1).rounded(4).border_1().border_color(color).text_size(11).text_color(color).child(d.status)))
+        .child(v_flex().gap(4).children(rows.map(([l, v]) => this.metaRow(t, l, v))))
+        .child(div().text_size(11).text_color(t.dim).child("Description"))
+        .child(d.description
+          ? v_flex().gap(0).children(d.description.split("\n").map((l) => div().min_h(18).child(l)))
+          : div().text_size(12).text_color(t.muted).child("Pas de description.")),
+      h_flex().flex_none().h(44).px(14).gap(8).items_center().justify_end().border_t(1).border_color(t.border)
+        .child(this.button("detail-open", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(d.key, cx), true)));
+  }
+
   render() {
+    if (this.detailKey) return this.renderDetail();
     const t = theme();
     const settings = this.view === "settings";
     const c = this.config;
