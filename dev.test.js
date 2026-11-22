@@ -79,3 +79,28 @@ test("git arguments", () => {
   assert.deepEqual(REFS_ARGS.slice(0, 2), ["for-each-ref", "refs/heads"]);
   assert.ok(COMMITS_FORMAT.includes("%x1f"));
 });
+
+import { parseGitlabInput, repoFlag, mrsSearchPath, mrCommitsPath, mergeMrs, parseGitlabCommits } from "./dev.js";
+test("parseGitlabInput: a plain path, a URL or an ssh remote", () => {
+  assert.deepEqual(parseGitlabInput("bquentin/apps/admiral"), { host: null, path: "bquentin/apps/admiral" });
+  assert.deepEqual(parseGitlabInput(" /a/b/ "), { host: null, path: "a/b" });
+  assert.deepEqual(parseGitlabInput("https://git.corp.fr/a/b.git"), { host: "git.corp.fr", path: "a/b" });
+  assert.deepEqual(parseGitlabInput("git@gitlab.com:a/b.git"), { host: "gitlab.com", path: "a/b" });
+  assert.equal(parseGitlabInput(""), null);
+  assert.equal(parseGitlabInput("pas un dépôt"), null);
+  assert.equal(parseGitlabInput("seul"), null);
+});
+test("repoFlag, search and commit paths", () => {
+  assert.equal(repoFlag({ host: null, path: "a/b" }), "a/b");
+  assert.equal(repoFlag({ host: "h.fr", path: "a/b" }), "h.fr/a/b");
+  const p = { host: null, path: "a/b" };
+  assert.equal(mrsSearchPath(p, "AD-5"), "projects/a%2Fb/merge_requests?state=all&search=AD-5&per_page=50&order_by=updated_at");
+  assert.equal(mrCommitsPath(p, 12), "projects/a%2Fb/merge_requests/12/commits?per_page=30");
+});
+test("mergeMrs: by iid, newest first", () => {
+  assert.deepEqual(mergeMrs([{ iid: 2 }, { iid: 5 }], [{ iid: 2 }, { iid: 9 }]).map((m) => m.iid), [9, 5, 2]);
+});
+test("parseGitlabCommits", () => {
+  const raw = JSON.stringify([{ id: "abcdef123", short_id: "abcdef12", title: "AD-5 x", author_name: "Ann", created_at: "2026-11-21T18:20:00.000+01:00" }, { title: "sans id" }]);
+  assert.deepEqual(parseGitlabCommits(raw), [{ hash: "abcdef123", short: "abcdef12", subject: "AD-5 x", author: "Ann", date: "2026-11-21T18:20:00.000+01:00" }]);
+});

@@ -90,17 +90,19 @@ test("toggleType adds then removes an issue type id", () => {
   assert.deepEqual(toggleType(a, "10001").types, []);
 });
 
-import { setRepo } from "./config.js";
-test("setRepo sets the local clone of one project, trimmed; empty clears it", () => {
+import { updateProject } from "./config.js";
+test("updateProject changes one project only; text is trimmed, labels deduped", () => {
   let c = addProject(loadConfig({ getItem: () => null }), "AD", []);
   c = addProject(c, "SAM", []);
-  const a = setRepo(c, "AD", "  ~/x/admiral  ");
-  assert.equal(a.projects.find((p) => p.key === "AD").repo, "~/x/admiral");
+  const a = updateProject(c, "AD", { repo: "  ~/x/admiral  ", gitlab: " a/b ", labels: [" devops", "devops", ""] });
+  const ad = a.projects.find((p) => p.key === "AD");
+  assert.deepEqual([ad.repo, ad.gitlab, ad.labels], ["~/x/admiral", "a/b", ["devops"]]);
   assert.equal(a.projects.find((p) => p.key === "SAM").repo, undefined);
-  assert.equal(setRepo(a, "AD", "").projects[0].repo, "");
+  assert.equal(updateProject(a, "AD", { repo: "" }).projects[0].repo, "");
+  assert.deepEqual(updateProject(a, "AD", { repo: "/z" }).projects[0].labels, ["devops"]);
 });
 test("addProject on a known key keeps its repo", () => {
-  let c = setRepo(addProject(loadConfig({ getItem: () => null }), "AD", []), "AD", "/r");
+  let c = updateProject(addProject(loadConfig({ getItem: () => null }), "AD", []), "AD", { repo: "/r" });
   c = addProject(c, "AD", ["devops"]);
   assert.deepEqual(c.projects[0], { key: "AD", labels: ["devops"], repo: "/r" });
 });

@@ -45,8 +45,15 @@ export function toggleType(config, id) {
   return { ...config, types };
 }
 
-// The local clone whose branches and commits are shown under the project's tickets ("" = none).
-export function setRepo(config, key, path) {
-  const repo = String(path ?? "").trim();
-  return { ...config, projects: config.projects.map((p) => (p.key === key ? { ...p, repo } : p)) };
+// Changes one followed project: labels (a list), repo (local clone) and gitlab (group/project or URL). Text is trimmed.
+export function updateProject(config, key, patch) {
+  const projects = config.projects.map((p) => {
+    if (p.key !== key) return p;
+    const next = { ...p };
+    if (patch.labels) next.labels = [...new Set(patch.labels.map((l) => String(l).trim()).filter(Boolean))];
+    if (patch.repo !== undefined) next.repo = String(patch.repo).trim();
+    if (patch.gitlab !== undefined) next.gitlab = String(patch.gitlab).trim();
+    return next;
+  });
+  return { ...config, projects };
 }

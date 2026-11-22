@@ -2,8 +2,8 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home } from "herdr";
 import { searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
-import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, branchesPath, parseMrs, parseRemoteBranches, mergeBranches, expandHome } from "./dev.js";
-import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, setRepo } from "./config.js";
+import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, branchesPath, parseMrs, parseRemoteBranches, mergeBranches, expandHome, parseGitlabInput, repoFlag, mrsSearchPath, mrCommitsPath, mergeMrs, parseGitlabCommits } from "./dev.js";
+import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
 const SPRINT_KEY = "sprintSupported";
 const cacheKey = (project) => `cache:${project}`;
@@ -44,12 +44,19 @@ export default class Jira extends View {
     this.availableError = "";
     this.discovered = null; // the project whose statuses were looked up this session
     this.handle = cx.focus_handle();
-    this.repoInput = InputState.new({ placeholder: "Dépôt local du projet (ex. ~/projets/app)" });
-    this.repoInput.on("submit", (_e, cx) => this.saveRepo(cx));
+    // The settings: a tab (projects | general), the project being edited, and its fields.
+    this.settingsTab = "projects";
+    this.settingsProject = this.config.selected;
+    this.adding = false;
+    this.pLabels = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
+    this.pGitlab = InputState.new({ placeholder: "Dépôt GitLab : groupe/projet ou URL (pour les MRs)" });
+    this.pRepo = InputState.new({ placeholder: "Dépôt local : ~/projets/app (facultatif, pour les commits)" });
+    for (const input of [this.pLabels, this.pGitlab, this.pRepo]) input.on("submit", (_e, cx) => this.saveProject(cx));
     this.keyInput = InputState.new({ placeholder: "Clé du projet (ex. ABC)" });
     this.labelsInput = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
     this.keyInput.on("submit", (_e, cx) => this.add(cx));
     this.labelsInput.on("submit", (_e, cx) => this.add(cx));
+    this.syncProjectInputs();
     // One cheap check a minute; the request only goes out when the setting says so.
     cx.timer.every(60000, (cx) => {
       const m = this.config.refreshMinutes;
@@ -61,7 +68,7 @@ export default class Jira extends View {
   initDetail(props, cx) {
     this.overlay = props.overlay;
     this.sprint = props.sprint !== false;
-    this.repos = props.repos ?? {}; // Jira project key -> local clone
+    this.repos = props.projects ?? {}; // Jira project key -> { repo: local clone, gitlab }
     this.chain = []; // the ticket's ancestors, topmost first, shown above it
     this.loadDetail(props.ticket, null, cx);
   }
@@ -110,48 +117,65 @@ export default class Jira extends View {
     });
   }
 
-  // Branches, commits and merge requests whose name or message has the ticket's key: git in the local clone, glab for GitLab.
+  // Branches, commits and merge requests whose name or message has the ticket's key: git in the local clone (if any), glab for GitLab.
   // Each step that fails adds a note and the others still show.
   loadDev(key, cx) {
-    const dir = expandHome(this.repos[key.split("-")[0].toUpperCase()] ?? "", home());
-    const dev = { state: dir ? "loading" : "norepo", branches: [], commits: [], mrs: [], notes: [], cwd: dir };
+    const cfg = this.repos[key.split("-")[0].toUpperCase()] ?? {};
+    const dir = expandHome(cfg.repo ?? "", home());
+    const configured = parseGitlabInput(cfg.gitlab);
+    const dev = { state: dir || configured ? "loading" : "norepo", branches: [], commits: [], mrs: [], notes: [], cwd: dir, glabRepo: configured ? repoFlag(configured) : "" };
     this.dev = dev;
-    if (!dir) return;
+    if (dev.state === "norepo") return;
     const alive = () => this.detailKey === key && this.dev === dev;
+    const first = (e) => String(e?.message ?? e).split("\n")[0];
     const git = async (args) => {
       const r = await exec("git", args, { cwd: dir, timeout: 30000 });
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
       return r.stdout;
     };
     cx.spawn(async (cx) => {
-      let remote = null;
-      try {
-        dev.branches = parseRefs(await git(REFS_ARGS), key);
-        let found = parseCommits(await git(["log", "--all", "-i", `--grep=${key}`, COMMITS_FORMAT, "-n", "100", "--"]));
-        found = keepKeyed(found, key);
-        if (dev.branches.length) {
-          let base = "main";
-          try { base = (await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).trim() || base; } catch { /* no origin/HEAD: main */ }
-          const refs = dev.branches.map((b) => (b.local ? b.name : `origin/${b.name}`));
-          try { found = [...found, ...parseCommits(await git(["log", ...refs, "--not", base, COMMITS_FORMAT, "-n", "50", "--"]))]; } catch { /* base branch missing: only the messages */ }
+      let remote = configured;
+      if (dir) {
+        try {
+          dev.branches = parseRefs(await git(REFS_ARGS), key);
+          let found = keepKeyed(parseCommits(await git(["log", "--all", "-i", `--grep=${key}`, COMMITS_FORMAT, "-n", "100", "--"])), key);
+          if (dev.branches.length) {
+            let base = "main";
+            try { base = (await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).trim() || base; } catch { /* no origin/HEAD: main */ }
+            const refs = dev.branches.map((b) => (b.local ? b.name : `origin/${b.name}`));
+            try { found = [...found, ...parseCommits(await git(["log", ...refs, "--not", base, COMMITS_FORMAT, "-n", "50", "--"]))]; } catch { /* base branch missing: only the messages */ }
+          }
+          dev.commits = mergeCommits(found);
+        } catch (e) { dev.notes.push(`git : ${first(e)}`); }
+        if (!remote) {
+          try { remote = gitlabProject(await git(["remote", "get-url", "origin"])); } catch { /* no origin */ }
         }
-        dev.commits = mergeCommits(found);
-        remote = gitlabProject(await git(["remote", "get-url", "origin"]));
-      } catch (e) {
-        dev.notes.push(`git : ${String(e?.message ?? e).split("\n")[0]}`);
       }
       if (!alive()) return;
       cx.notify();
       if (remote) {
+        dev.glabRepo = repoFlag(remote);
         const glab = async (path) => {
-          const r = await exec("glab", ["api", "--hostname", remote.host, path], { cwd: dir, timeout: 30000 });
+          const r = await exec("glab", ["api", ...(remote.host ? ["--hostname", remote.host] : []), path], { ...(dir ? { cwd: dir } : {}), timeout: 30000 });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
           return r.stdout;
         };
-        const [mrs, names] = await Promise.allSettled([glab(mrsPath(remote)), glab(branchesPath(remote, key))]);
-        try { if (mrs.status === "rejected") throw mrs.reason; dev.mrs = parseMrs(mrs.value, key); } catch (e) { dev.notes.push(`GitLab : ${String(e?.message ?? e).split("\n")[0]}`); }
-        try { if (names.status === "rejected") throw names.reason; dev.branches = mergeBranches(dev.branches, parseRemoteBranches(names.value)); } catch { /* the MRs note is enough */ }
-      } else if (!dev.notes.length) dev.notes.push("Pas de remote GitLab sur ce dépôt : MRs indisponibles.");
+        // The search finds old tickets' MRs (title, description); the recent list finds those named only by their branch.
+        const [search, recent, names] = await Promise.allSettled([glab(mrsSearchPath(remote, key)), glab(mrsPath(remote)), glab(branchesPath(remote, key))]);
+        const lists = [];
+        let failure = null;
+        for (const r of [search, recent]) {
+          try { if (r.status === "rejected") throw r.reason; lists.push(parseMrs(r.value, key)); } catch (e) { failure = e; }
+        }
+        if (!lists.length) dev.notes.push(`GitLab : ${first(failure)}`);
+        dev.mrs = mergeMrs(...lists);
+        try { if (names.status === "fulfilled") dev.branches = mergeBranches(dev.branches, parseRemoteBranches(names.value)); } catch { /* the MRs note is enough */ }
+        if (!dir && dev.mrs.length) {
+          // No local clone: the commits of the first MRs stand in for it.
+          const got = await Promise.allSettled(dev.mrs.slice(0, 5).map((m) => glab(mrCommitsPath(remote, m.iid))));
+          dev.commits = mergeCommits(...got.map((g) => { try { return g.status === "fulfilled" ? parseGitlabCommits(g.value) : []; } catch { return []; } }));
+        }
+      } else if (!dev.notes.length) dev.notes.push("Aucun dépôt GitLab connu : renseigne-le dans les réglages pour voir les MRs.");
       if (!alive()) return;
       dev.state = "ok";
       cx.notify();
@@ -161,7 +185,8 @@ export default class Jira extends View {
   openMr(iid, cx) {
     cx.spawn(async () => {
       try {
-        const r = await exec("glab", ["mr", "view", String(iid), "--web"], { cwd: this.dev.cwd, timeout: 20000 });
+        const args = ["mr", "view", String(iid), "--web", ...(this.dev.glabRepo ? ["-R", this.dev.glabRepo] : [])];
+        const r = await exec("glab", args, { ...(this.dev.cwd ? { cwd: this.dev.cwd } : {}), timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
       } catch (e) {
         notify({ title: `Impossible d'ouvrir la MR !${iid}`, body: String(e?.message ?? e), level: "error" });
@@ -204,7 +229,7 @@ export default class Jira extends View {
 
   // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
   showTicket(key) {
-    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported, repos: Object.fromEntries(this.config.projects.filter((p) => p.repo).map((p) => [p.key, p.repo])) } });
+    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported, projects: Object.fromEntries(this.config.projects.filter((p) => p.repo || p.gitlab).map((p) => [p.key, { repo: p.repo ?? "", gitlab: p.gitlab ?? "" }])) } });
   }
 
   readSprints(project) {
@@ -300,31 +325,53 @@ export default class Jira extends View {
       this.knownStatuses = this.readStatuses(config.selected);
       this.knownTypes = this.readTypes(config.selected);
       this.status = "idle";
-      this.syncRepoInput();
     }
     if (!keepMenu) this.menu = null;
     this.fetch(cx);
     cx.notify();
   }
 
-  saveRepo(cx) {
-    if (!this.config.selected) return;
-    this.update(setRepo(this.config, this.config.selected, this.repoInput.value()), cx);
+  // The project edited in the settings: the one chosen there, else the first one.
+  editedProject() {
+    const ps = this.config.projects;
+    return ps.find((p) => p.key === this.settingsProject) ?? ps[0] ?? null;
   }
 
-  syncRepoInput() {
-    const p = this.config.projects.find((x) => x.key === this.config.selected);
-    this.repoInput.set_value(p?.repo ?? "");
+  syncProjectInputs() {
+    const p = this.editedProject();
+    this.settingsProject = p?.key ?? null;
+    this.pLabels.set_value(p ? p.labels.join(", ") : "");
+    this.pGitlab.set_value(p?.gitlab ?? "");
+    this.pRepo.set_value(p?.repo ?? "");
+  }
+
+  saveProject(cx) {
+    const p = this.editedProject();
+    if (!p) return;
+    this.update(updateProject(this.config, p.key, { labels: this.pLabels.value().split(","), gitlab: this.pGitlab.value(), repo: this.pRepo.value() }), cx);
+  }
+
+  chooseProject(key, cx) {
+    this.settingsProject = key;
+    this.adding = false;
+    this.menu = null;
+    this.syncProjectInputs();
+    cx.notify();
   }
 
   add(cx) {
     const labels = this.labelsInput.value().split(",");
-    const next = addProject(this.config, this.keyInput.value(), labels);
+    const key = this.keyInput.value().replace(/\s+/g, "").toUpperCase();
+    const next = addProject(this.config, key, labels);
     if (next === this.config) return;
     this.keyInput.set_value("");
     this.labelsInput.set_value("");
+    this.settingsProject = key;
+    this.adding = false;
     this.update(next, cx);
+    this.syncProjectInputs();
   }
+
 
   readCache(project) {
     if (!project) return [];
@@ -469,7 +516,7 @@ export default class Jira extends View {
         .child(this.button("projects-reload", this.availableState === "loading" ? "…" : "Actualiser", t, (_e, cx) => this.loadProjects(cx))))
       .when(this.availableState === "error", (e) => e.child(div().text_size(12).text_color(t.blocked).child(this.availableError)))
       .children(left.map((p) => h_flex().id(`avail-${p.key}`).gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.update(addProject(c, p.key, []), cx))
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.settingsProject = p.key; this.adding = false; this.update(addProject(c, p.key, []), cx); this.syncProjectInputs(); })
         .child(div().font_semibold().child(p.key))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.name))
         .child(div().text_size(12).text_color(t.accent).child("Ajouter"))))
@@ -477,26 +524,50 @@ export default class Jira extends View {
   }
 
   settings(t) {
-    const c = this.config;
-    const field = (input) => div().h(32).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).bg(t.background).child(Input.new(input).h_full().flex_1().text_size(12).text_color(t.foreground));
+    const tab = (id, label) => this.button(`tab-${id}`, label, t, (_e, cx) => { this.settingsTab = id; this.menu = null; cx.notify(); }, this.settingsTab === id);
     return v_flex().id("jira-settings").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10)
-      .child(div().text_size(11).text_color(t.dim).child("Projets suivis"))
-      .children(c.projects.map((p) => h_flex().gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised)
-        .child(div().font_semibold().child(p.key))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${p.labels.length ? p.labels.join(", ") : "aucun libellé"}${p.repo ? ` · ${p.repo}` : ""}`))
-        .child(this.button(`rm-${p.key}`, "Retirer", t, (_e, cx) => this.update(removeProject(c, p.key), cx)))))
-      .when(!c.projects.length, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet.")))
-      .child(this.availableProjects(t))
-      .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
-      .child(field(this.keyInput)).child(field(this.labelsInput))
-      .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)))
-      .child(div().pt(6).text_size(11).text_color(t.dim).child(`Dépôt local de ${c.selected ?? "…"} (branches, commits, MRs)`))
-      .child(field(this.repoInput))
-      .child(h_flex().child(this.button("repo-save", "Enregistrer le dépôt", t, (_e, cx) => this.saveRepo(cx))))
-      .child(div().pt(6).text_size(11).text_color(t.dim).child("Rafraîchissement automatique"))
+      .child(h_flex().gap(6).child(tab("projects", "Projets")).child(tab("general", "Général")))
+      .child(this.settingsTab === "projects" ? this.projectsTab(t) : this.generalTab(t));
+  }
+
+  field(input, t) {
+    return div().h(32).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).bg(t.background).child(Input.new(input).h_full().flex_1().text_size(12).text_color(t.foreground));
+  }
+
+  generalTab(t) {
+    const c = this.config;
+    return v_flex().gap(10)
+      .child(div().text_size(11).text_color(t.dim).child("Rafraîchissement automatique"))
       .child(h_flex().gap(6).children(REFRESH_CHOICES.map(([m, text]) =>
         this.button(`refresh-${m}`, text, t, (_e, cx) => this.update({ ...c, refreshMinutes: m }, cx), c.refreshMinutes === m))));
   }
+
+  // Pick a followed project and edit it; "+ Ajouter un projet" opens the list of Jira's projects.
+  projectsTab(t) {
+    const c = this.config;
+    const p = this.editedProject();
+    const label = (text) => div().text_size(11).text_color(t.dim).child(text);
+    return v_flex().gap(10)
+      .child(h_flex().gap(8).items_start().flex_wrap()
+        .child(this.dropdown("sproject", p?.key ?? "Aucun projet", c.projects.map((x) => [x.key, x.key]), p?.key, t, (key, cx) => this.chooseProject(key, cx)))
+        .child(this.button("add-toggle", "+ Ajouter un projet", t, (_e, cx) => { this.adding = !this.adding; this.menu = null; cx.notify(); }, this.adding)))
+      .when(this.adding, (e) => e.child(v_flex().gap(8)
+        .child(this.availableProjects(t))
+        .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
+        .child(this.field(this.keyInput, t))
+        .child(this.field(this.labelsInput, t))
+        .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)))))
+      .when(!this.adding && !p, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet suivi. Ajoutes-en un.")))
+      .when(!this.adding && Boolean(p), (e) => e.child(v_flex().gap(8)
+        .child(label(`Libellés de ${p.key}`)).child(this.field(this.pLabels, t))
+        .child(label("Dépôt GitLab (MRs, branches distantes)")).child(this.field(this.pGitlab, t))
+        .child(label("Dépôt local (commits, branches locales)")).child(this.field(this.pRepo, t))
+        .child(h_flex().gap(8)
+          .child(this.button("save-project", "Enregistrer", t, (_e, cx) => this.saveProject(cx), true))
+          .child(div().flex_1())
+          .child(this.button(`rm-${p.key}`, "Retirer ce projet", t, (_e, cx) => { this.update(removeProject(c, p.key), cx); this.syncProjectInputs(); })))));
+  }
+
 
   metaRow(t, label, value) {
     return h_flex().gap(10).text_size(12)
@@ -522,7 +593,7 @@ export default class Jira extends View {
     const dev = this.dev;
     if (dev.state === "idle") return div();
     const title = (text) => div().text_size(11).text_color(t.dim).child(text);
-    if (dev.state === "norepo") return v_flex().gap(4).child(title("Développement")).child(div().text_size(12).text_color(t.muted).child("Associe un dépôt local à ce projet dans les réglages (⚙) pour voir branches, commits et MRs."));
+    if (dev.state === "norepo") return v_flex().gap(4).child(title("Développement")).child(div().text_size(12).text_color(t.muted).child("Renseigne le dépôt GitLab (et si tu veux le dépôt local) de ce projet dans les réglages (⚙) pour voir branches, commits et MRs."));
     const chip = (text, color) => div().flex_none().px(5).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
     const mrColor = (m) => (m.state === "merged" ? t.done : m.state === "closed" ? t.blocked : t.working);
     const none = !dev.branches.length && !dev.commits.length && !dev.mrs.length;
@@ -617,7 +688,7 @@ export default class Jira extends View {
         .child(div().flex_1())
         .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
         .when(!settings && Boolean(c.selected), (e) => e.child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
-        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings) this.syncRepoInput(); if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
+        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings) this.syncProjectInputs(); if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
       .when(!settings && c.projects.length > 0, (e) => e.child(this.filterBar(t)))
       .child(settings ? this.settings(t) : this.body(t));
   }

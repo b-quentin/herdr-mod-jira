@@ -92,3 +92,34 @@ export function expandHome(path, home) {
   if (p.startsWith("~/")) return `${home}/${p.slice(2)}`;
   return p;
 }
+
+// What the settings take for a GitLab project: a URL / ssh remote, or a plain "group/project" path.
+// A plain path has no host: glab then uses gitlab.com (or the host it is logged in to).
+export function parseGitlabInput(input) {
+  const s = String(input ?? "").trim();
+  if (!s) return null;
+  const url = gitlabProject(s);
+  if (url) return url;
+  const path = s.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
+  return /^[\w.-]+(\/[\w.-]+)+$/.test(path) ? { host: null, path } : null;
+}
+
+// glab's -R: [HOST/]group/project
+export const repoFlag = (p) => (p.host ? `${p.host}/${p.path}` : p.path);
+
+// GitLab searches the title and the description; the branch name is matched by the caller (parseMrs).
+export const mrsSearchPath = (p, key) => `projects/${enc(p)}/merge_requests?state=all&search=${encodeURIComponent(key)}&per_page=50&order_by=updated_at`;
+export const mrCommitsPath = (p, iid) => `projects/${enc(p)}/merge_requests/${encodeURIComponent(iid)}/commits?per_page=30`;
+
+export function mergeMrs(...lists) {
+  const seen = new Map();
+  for (const m of lists.flat()) if (!seen.has(m.iid)) seen.set(m.iid, m);
+  return [...seen.values()].sort((a, b) => b.iid - a.iid);
+}
+
+// A merge request's commits as GitLab gives them, in the shape of parseCommits.
+export function parseGitlabCommits(raw) {
+  const items = JSON.parse(raw);
+  if (!Array.isArray(items)) throw new Error("unexpected glab output");
+  return items.map((c) => ({ hash: c.id ?? "", short: c.short_id ?? String(c.id ?? "").slice(0, 8), subject: c.title ?? "", author: c.author_name ?? "", date: c.created_at ?? "" })).filter((c) => c.hash);
+}
