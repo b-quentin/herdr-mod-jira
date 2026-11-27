@@ -1,11 +1,19 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared } from "herdr";
+import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared, spaces, run } from "herdr";
 import * as fs from "fs/promises";
 import { kanbanColumns, transitionArgs, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
+import { findArgs, linkArgs, unlinkArgs, reposArgs, currentArgs, sourceLabel, openRepo, execWithFallback, callAdmiral } from "./links.js";
+import { NAV_HOME, normalizeNav, breadcrumbModel, projectList, navAfterAdd, navAfterRemove } from "./nav.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
+// Herdr lancé depuis le bureau n'a pas ~/go/bin dans son PATH : repli sur le chemin absolu d'admiral.
+const admiralExec = execWithFallback(exec, ["admiral", `${home()}/go/bin/admiral`]);
+const dirExists = (p) => exec("test", ["-d", p]).then((r) => r.code === 0, () => false);
+
+const NAV = "jira.nav"; // navigation : { view: "home" | "project" | "project-settings" | "settings" | "add", key? }, écrite aussi par la sidebar
+const PROJECTS_SHARED = "jira.projects"; // [{ key, name, labels }] publié pour la sidebar (son stockage n'est pas lisible par un autre mod)
 const SPRINT_KEY = "sprintSupported";
 const cacheKey = (project) => `cache:${project}`;
 const sprintsKey = (project) => `sprints:${project}`;
@@ -39,7 +47,8 @@ export default class Jira extends View {
     this.drag = null; // a card being dragged on the board: { key, summary, from (status id), fromName, started }
     this.over = null; // the status id of the column under the pointer while dragging
     // Views with different props get separate storage: open this mod with no props.
-    this.view = "list"; // list | settings
+    this.lastPublished = ""; // dernière liste de projets publiée pour la sidebar
+    this.lastNavJson = ""; // dernière navigation vue (un changement ferme la fiche ouverte dans la page)
     this.menu = null; // null | "project" | "sprint"
     this.knownSprints = this.readSprints(this.config.selected);
     this.knownStatuses = this.readStatuses(this.config.selected);
@@ -51,7 +60,6 @@ export default class Jira extends View {
     this.discovered = null; // the project whose statuses were looked up this session
     this.handle = cx.focus_handle();
     // The settings: a tab (projects | general), the project being edited, and its fields.
-    this.settingsTab = "general";
     this.settingsProject = this.config.selected;
     this.adding = false;
     this.pLabels = InputState.new({ placeholder: "Libellés, séparés par des virgules (facultatif)" });
@@ -74,6 +82,10 @@ export default class Jira extends View {
     });
     if (this.config.selected && !checking()) this.fetch(cx);
     if (this.config.reposRoot && Date.now() - this.scan.at > SCAN_MAX_AGE) this.scanNow(cx);
+    // Au lancement de Herdr (une fois, pas à chaque rechargement du mod) : on commence par la liste des projets.
+    if (!checking() && !globalThis.__jiraNavBooted) { globalThis.__jiraNavBooted = true; setShared(NAV, NAV_HOME); }
+    if (!checking() && this.available.length === 0) this.loadProjects(cx);
+    this.publishProjects();
   }
 
   // The confirmation dialog of a move: it only acts when the user presses "Confirmer".
@@ -148,6 +160,7 @@ export default class Jira extends View {
     this.detailError = "";
     this.children = []; // the tickets under this one, read after the sheet
     this.dev = { state: "idle", branches: [], commits: [], mrs: [], notes: [], cwd: "" }; // branches, commits and MRs, read after the sheet
+    this.links = { state: "idle", data: [], error: "", mine: "", pick: null, busy: false }; // the local repositories tied to the ticket (Admiral)
     if (known) this.chain = known;
     const args = detailArgs(key, this.sprint);
     if (!args || checking()) { this.detailState = "error"; this.detailError = "Clé de ticket invalide"; cx.notify(); return; }
@@ -162,6 +175,7 @@ export default class Jira extends View {
         cx.notify();
         this.loadChildren(key, cx);
         this.loadDev(key, cx);
+        this.loadLinks(key, cx);
         if (!known) await this.climb(key, d.parent, cx);
       } catch (e) {
         if (this.detailKey !== key) return;
@@ -246,6 +260,65 @@ export default class Jira extends View {
     });
   }
 
+  // The local repositories tied to the ticket, from Admiral's local database (no push needed). Never touches Jira.
+  loadLinks(key, cx) {
+    const links = { state: "loading", data: [], error: "", mine: "", pick: null, busy: false };
+    this.links = links;
+    cx.spawn(async (cx) => {
+      try {
+        const [found, cur] = await Promise.all([callAdmiral(admiralExec, findArgs(key), { timeout: 30000 }), callAdmiral(admiralExec, currentArgs(), { timeout: 10000 })]);
+        if (this.detailKey !== key || this.links !== links) return;
+        links.mine = cur.ok ? `${cur.data.org}/${cur.data.workspace}` : "";
+        if (found.ok) { links.data = found.data; links.state = "ok"; } else { links.error = found.error.message; links.state = "error"; }
+      } catch (e) { links.error = String(e?.message ?? e); links.state = "error"; }
+      cx.notify();
+    });
+  }
+
+  // Runs an Admiral change (link or unlink), shows its error as is, then reads the links again.
+  changeLink(cx, args) {
+    const links = this.links;
+    if (links.busy) return;
+    links.busy = true;
+    links.error = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await callAdmiral(admiralExec, args, { timeout: 30000 });
+        if (!r.ok) links.error = r.error.message;
+        else links.pick = null;
+      } catch (e) { links.error = String(e?.message ?? e); }
+      links.busy = false;
+      const err = links.error;
+      this.loadLinks(this.detailKey, cx);
+      this.links.error = err;
+      cx.notify();
+    });
+  }
+
+  // Lists the repositories of the current workspace that can be tied to the ticket.
+  togglePick(cx) {
+    const links = this.links;
+    if (links.pick) { links.pick = null; cx.notify(); return; }
+    links.pick = { state: "loading", repos: [] };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await callAdmiral(admiralExec, reposArgs(), { timeout: 30000 });
+      if (!links.pick) return;
+      links.pick = r.ok ? { state: "ok", repos: r.data } : { state: "error", repos: [], error: r.error.message };
+      cx.notify();
+    });
+  }
+
+  // Opens the repository's space in Herdr (selects the one already open on its folder).
+  openLinked(cx, link) {
+    cx.spawn(async (cx) => {
+      const r = await openRepo({ spaces, run, exists: dirExists }, link);
+      this.links.error = r.ok ? "" : r.error.message;
+      cx.notify();
+    });
+  }
+
   // Opens a ticket from the list under the open one: the open one becomes its last parent.
   goChild(child, cx) {
     const d = this.detail;
@@ -301,6 +374,9 @@ export default class Jira extends View {
     this.repos = this.rootSet ? this.scan.repos : [];
     this.chain = [];
     this.history = Array.isArray(req.history) ? req.history : [];
+    // Un ticket demandé depuis une autre app : on affiche son projet, s'il est suivi.
+    const project = /^([A-Za-z][A-Za-z0-9_]*)-\d+$/.exec(String(req.ticket ?? ""))?.[1]?.toUpperCase();
+    if (project && this.config.projects.some((p) => p.key === project)) setShared(NAV, { view: "project", key: project });
     this.loadDetail(req.ticket, Array.isArray(req.chain) ? req.chain : null, cx);
   }
 
@@ -338,6 +414,7 @@ export default class Jira extends View {
         this.available = parseProjects(r.stdout);
         localStorage.setItem(PROJECTS_KEY, JSON.stringify(this.available));
         this.availableState = "ok";
+        this.publishProjects();
       } catch (e) {
         this.availableState = "error";
         this.availableError = classifyError(e?.message) === "auth" ? "acli n'est pas authentifié : lance acli jira auth login" : String(e?.message ?? e);
@@ -410,6 +487,7 @@ export default class Jira extends View {
     const projectChanged = config.selected !== this.config.selected;
     this.config = config;
     saveConfig(localStorage, config);
+    this.publishProjects();
     if (projectChanged) {
       this.tickets = this.readCache(config.selected);
       this.knownSprints = this.readSprints(config.selected);
@@ -477,14 +555,6 @@ export default class Jira extends View {
     this.scanNow(cx);
   }
 
-  chooseProject(key, cx) {
-    this.settingsProject = key;
-    this.adding = false;
-    this.menu = null;
-    this.syncProjectInputs();
-    cx.notify();
-  }
-
   add(cx) {
     const labels = this.labelsInput.value().split(",");
     const key = this.keyInput.value().replace(/\s+/g, "").toUpperCase();
@@ -496,6 +566,7 @@ export default class Jira extends View {
     this.adding = false;
     this.update(next, cx);
     this.syncProjectInputs();
+    setShared(NAV, navAfterAdd(key));
   }
 
 
@@ -642,7 +713,7 @@ export default class Jira extends View {
   }
 
   body(t) {
-    if (!this.config.projects.length) return this.message(t, "Aucun projet Jira configuré", "Ouvre les réglages pour ajouter un projet.");
+    if (!this.config.projects.length) return this.message(t, "Aucun projet Jira suivi", "Ajoute un projet avec le + de la liste.");
     if (this.status === "auth") return this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login");
     if (this.status === "missing") return this.message(t, "acli est introuvable", this.error);
     if (this.status === "error") return this.message(t, "Erreur Jira", this.error);
@@ -681,7 +752,6 @@ export default class Jira extends View {
     const typeOptions = [[null, "Tous les types"], ...this.knownTypes.map((x) => [x.id, x.name]), ...c.types.filter((id) => !this.knownTypes.some((x) => x.id === id)).map((id) => [id, id])];
     const typeLabel = c.types.length === 0 ? "Tous les types" : c.types.length === 1 ? tnameOf(c.types[0]) : `${c.types.length} types`;
     return h_flex().flex_none().px(12).py(8).gap(8).items_start().flex_wrap().border_b(1).border_color(t.border)
-      .child(this.dropdown("project", c.selected ?? "Projet", c.projects.map((p) => [p.key, p.key]), c.selected, t, (key, cx) => this.update({ ...c, selected: key, sprint: "@active", statuses: [], types: [] }, cx)))
       .when(this.sprintSupported, (e) => e.child(this.dropdown("sprint", sprintLabel, sprintOptions, c.sprint, t, (v, cx) => this.update({ ...c, sprint: v }, cx))))
       .child(this.dropdown("status", statusLabel, statusOptions, c.statuses, t, (id, cx) => this.update(toggleStatus(c, id), cx, id !== OPEN), true))
       .child(this.dropdown("type", typeLabel, typeOptions, c.types, t, (id, cx) => (id === null ? this.update({ ...c, types: [] }, cx) : this.update(toggleType(c, id), cx, true)), true))
@@ -699,18 +769,11 @@ export default class Jira extends View {
         .child(this.button("projects-reload", this.availableState === "loading" ? "…" : "Actualiser", t, (_e, cx) => this.loadProjects(cx))))
       .when(this.availableState === "error", (e) => e.child(div().text_size(12).text_color(t.blocked).child(this.availableError)))
       .children(left.map((p) => h_flex().id(`avail-${p.key}`).gap(8).items_center().px(10).py(6).rounded(8).bg(t.raised).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.settingsProject = p.key; this.adding = false; this.update(addProject(c, p.key, []), cx); this.syncProjectInputs(); })
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.settingsProject = p.key; this.adding = false; this.update(addProject(c, p.key, []), cx); this.syncProjectInputs(); setShared(NAV, navAfterAdd(p.key)); })
         .child(div().font_semibold().child(p.key))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.name))
         .child(div().text_size(12).text_color(t.accent).child("Ajouter"))))
       .when(left.length === 0 && this.availableState === "ok", (e) => e.child(div().text_size(12).text_color(t.muted).child("Tous les projets sont déjà suivis.")));
-  }
-
-  settings(t) {
-    const tab = (id, label) => this.button(`tab-${id}`, label, t, (_e, cx) => { this.settingsTab = id; this.menu = null; cx.notify(); }, this.settingsTab === id);
-    return v_flex().id("jira-settings").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10)
-      .child(h_flex().gap(6).child(tab("general", "Général")).child(tab("projects", "Projets")))
-      .child(this.settingsTab === "projects" ? this.projectsTab(t) : this.generalTab(t));
   }
 
   field(input, t) {
@@ -733,33 +796,114 @@ export default class Jira extends View {
         this.button(`refresh-${m}`, text, t, (_e, cx) => this.update({ ...c, refreshMinutes: m }, cx), c.refreshMinutes === m))));
   }
 
-  // Pick a followed project and edit it; "+ Ajouter un projet" opens the list of Jira's projects.
-  projectsTab(t) {
-    const c = this.config;
-    const p = this.editedProject();
-    const label = (text) => div().text_size(11).text_color(t.dim).child(text);
-        // Name and numeric id come from the list of Jira projects (loaded when the settings open).
-    const info = p ? this.available.find((x) => x.key === p.key) : null;
-    return v_flex().gap(10)
-      .child(h_flex().gap(8).items_start().flex_wrap()
-        .child(this.dropdown("sproject", p?.key ?? "Aucun projet", c.projects.map((x) => [x.key, x.key]), p?.key, t, (key, cx) => this.chooseProject(key, cx)))
-        .child(this.button("add-toggle", "+ Ajouter un projet", t, (_e, cx) => { this.adding = !this.adding; this.menu = null; cx.notify(); }, this.adding)))
-      .when(!this.adding && Boolean(p) && Boolean(info), (e) => e.child(div().text_size(12).text_color(t.muted).child(`${info.name}${info.name ? " · " : ""}ID Jira ${info.id}`)))
-      .when(this.adding, (e) => e.child(v_flex().gap(8)
-        .child(this.availableProjects(t))
-        .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
-        .child(this.field(this.keyInput, t))
-        .child(this.field(this.labelsInput, t))
-        .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)))))
-      .when(!this.adding && !p, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun projet suivi. Ajoutes-en un.")))
-      .when(!this.adding && Boolean(p), (e) => e.child(v_flex().gap(8)
-        .child(label(`Libellés de ${p.key}`)).child(this.field(this.pLabels, t))
-        .child(h_flex().gap(8)
-          .child(this.button("save-project", "Enregistrer", t, (_e, cx) => this.saveProject(cx), true))
-          .child(div().flex_1())
-          .child(this.button(`rm-${p.key}`, "Retirer ce projet", t, (_e, cx) => { this.update(removeProject(c, p.key), cx); this.syncProjectInputs(); })))));
+  // --- Navigation (sidebar, fil d'Ariane, pages) ---------------------------------------------------
+  // Publie la liste des projets pour la sidebar, seulement quand elle change.
+  publishProjects() {
+    if (checking()) return;
+    const list = projectList(this.config, this.available);
+    const json = JSON.stringify(list);
+    if (json === this.lastPublished) return;
+    this.lastPublished = json;
+    setShared(PROJECTS_SHARED, list);
   }
 
+  navState() {
+    return normalizeNav(shared(NAV), this.config.projects);
+  }
+
+  // Met l'état local d'accord avec la navigation (écrite par la sidebar ou par un clic) : projet affiché, réglages, chargement.
+  reconcile(nav, cx) {
+    const json = JSON.stringify(nav);
+    if (json !== this.lastNavJson) {
+      this.lastNavJson = json;
+      if (this.inPage) this.closeSheet(cx); // une autre vue demandée : la fiche ouverte dans la page se ferme
+    }
+    const c = this.config;
+    if (nav.view === "project" && nav.key !== c.selected) this.update({ ...c, selected: nav.key, sprint: "@active", statuses: [], types: [] }, cx);
+    if (nav.view === "project-settings" && this.settingsProject !== nav.key) { this.settingsProject = nav.key; this.syncProjectInputs(); }
+    if (nav.view === "add" && this.availableState === "idle") this.loadProjects(cx);
+  }
+
+  closeSheet(cx) {
+    this.inPage = false;
+    this.detailKey = null;
+    this.detail = null;
+    this.history = [];
+    setShared("jira.page", null);
+    cx.notify();
+  }
+
+  // Fil d'Ariane de la page de droite ; `ticket` = la clé de la fiche ouverte dans la page, s'il y en a une.
+  renderCrumbs(t, nav, ticket) {
+    return h_flex().id("jira-crumbs").flex_none().px(14).pt(12).pb(4).gap(2).items_center().flex_wrap().text_size(12)
+      .children(breadcrumbModel(nav, ticket).flatMap((c, i) => [
+        ...(i > 0 ? [div().text_color(t.dim).child("›")] : []),
+        c.nav
+          ? div().id(`jira-crumb-${i}`).px(6).h(24).flex().items_center().rounded(5).text_color(t.muted).cursor_pointer()
+            .hover((x) => x.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { if (this.inPage) this.closeSheet(cx); setShared(NAV, c.nav); }).child(c.label)
+          : div().px(6).h(24).flex().items_center().text_color(t.foreground).font_semibold().child(c.label),
+      ]));
+  }
+
+  renderHome(t) {
+    const none = this.config.projects.length === 0;
+    return v_flex().p(20).gap(6)
+      .child(div().text_size(15).font_semibold().child("Jira"))
+      .child(div().text_size(12).text_color(t.dim).child(none ? "Aucun projet suivi. Ajoute-en un avec le + de la liste." : "Choisis un projet dans la liste."));
+  }
+
+  // Les tickets du projet choisi : barre d'outils (liste ou kanban, rafraîchir), filtres, puis la liste ou le tableau.
+  renderProjectPage(t) {
+    const c = this.config;
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1())
+        .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
+        .child(this.button("view-list", "Liste", t, (_e, cx) => this.setDisplay("list", cx), c.display !== "kanban"))
+        .child(this.button("view-kanban", "Kanban", t, (_e, cx) => this.setDisplay("kanban", cx), c.display === "kanban"))
+        .child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
+      .child(this.filterBar(t))
+      .child(this.body(t));
+  }
+
+  // Réglages d'un projet : ses libellés, ce que Jira en dit, et « Retirer ce projet ».
+  renderProjectSettings(t, key) {
+    const c = this.config;
+    const p = c.projects.find((x) => x.key === key);
+    if (!p) return this.renderHome(t);
+    const info = this.available.find((x) => x.key === key);
+    return v_flex().id("jira-project-settings").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10)
+      .child(div().text_size(15).font_semibold().child(`Réglages de ${key}`))
+      .when(Boolean(info), (e) => e.child(div().text_size(12).text_color(t.muted).child(`${info.name}${info.name ? " · " : ""}ID Jira ${info.id}`)))
+      .child(div().text_size(11).text_color(t.dim).child(`Libellés de ${key}`))
+      .child(this.field(this.pLabels, t))
+      .child(h_flex().gap(8)
+        .child(this.button("save-project", "Enregistrer", t, (_e, cx) => this.saveProject(cx), true))
+        .child(div().flex_1())
+        .child(this.button(`rm-${key}`, "Retirer ce projet", t, (_e, cx) => {
+          this.update(removeProject(c, key), cx);
+          setShared(NAV, navAfterRemove(this.navState(), key));
+          this.syncProjectInputs();
+        })));
+  }
+
+  // Les réglages de Jira en général : dossier des dépôts, rafraîchissement automatique.
+  renderGlobalSettings(t) {
+    return v_flex().id("jira-settings").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10)
+      .child(div().text_size(15).font_semibold().child("Réglages de Jira"))
+      .child(this.generalTab(t));
+  }
+
+  // Ajouter un projet : ceux que Jira te laisse voir (un clic), ou une clé saisie avec ses libellés.
+  renderAddProject(t) {
+    return v_flex().id("jira-add-project").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10)
+      .child(div().text_size(15).font_semibold().child("Ajouter un projet"))
+      .child(this.availableProjects(t))
+      .child(div().pt(6).text_size(11).text_color(t.dim).child("Ajouter un projet à la main"))
+      .child(this.field(this.keyInput, t))
+      .child(this.field(this.labelsInput, t))
+      .child(h_flex().child(this.button("add", "Ajouter", t, (_e, cx) => this.add(cx), true)));
+  }
 
   metaRow(t, label, value) {
     return h_flex().gap(10).text_size(12)
@@ -779,6 +923,37 @@ export default class Jira extends View {
           .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(p.summary)),
         div().flex_none().text_size(11).text_color(t.dim).child("›"),
       ]));
+  }
+
+  // The local repositories tied to this ticket, declared by hand or found in git; a wrong one can be decoupled.
+  linksSection(t) {
+    const L = this.links;
+    if (L.state === "idle") return div();
+    const key = this.detailKey;
+    const chip = (text, color) => div().flex_none().px(5).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
+    const tied = new Set(L.data.map((l) => l.repo));
+    const small = (id, text, action) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(5).border_1().border_color(t.border)
+      .text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(text);
+    return v_flex().gap(4)
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().text_size(11).text_color(t.dim).child(L.state === "loading" ? "Dépôts liés…" : `Dépôts liés (${L.data.length})`))
+        .child(small("links-pick", L.pick ? "Annuler" : "+ Lier un dépôt", (_e, cx) => this.togglePick(cx))))
+      .when(L.state === "ok" && L.data.length === 0, (e) => e.child(div().text_size(12).text_color(t.muted).child("Aucun dépôt lié à ce ticket.")))
+      .children(L.data.map((l) => h_flex().id(`link-${l.workspace}-${l.repo}`).gap(8).items_center().px(8).py(4).rounded(6).bg(t.raised)
+        .child(div().flex_1().min_w(0).truncate().text_size(12).tooltip(l.dir).child(l.repo))
+        .child(chip(l.workspace, t.dim))
+        .child(chip(sourceLabel(l.source), l.source === "declared" ? t.accent : t.idle))
+        .child(small(`link-open-${l.workspace}-${l.repo}`, "Ouvrir", (_e, cx) => this.openLinked(cx, l)))
+        .when(l.workspace === L.mine, (x) => x.child(small(`link-cut-${l.repo}`, "Découpler", (_e, cx) => this.changeLink(cx, unlinkArgs(l.repo, key)))))))
+      .when(Boolean(L.pick), (e) => e.child(v_flex().gap(3).p(6).rounded(6).border_1().border_color(t.border)
+        .child(div().text_size(11).text_color(t.dim).child("Dépôts du workspace courant"))
+        .when(L.pick?.state === "loading", (x) => x.child(div().text_size(12).text_color(t.muted).child("Chargement…")))
+        .when(L.pick?.state === "error", (x) => x.child(div().text_size(12).text_color(t.blocked).child(L.pick.error)))
+        .children((L.pick?.repos ?? []).filter((r) => !tied.has(`${r.host}/${r.path}`)).map((r) =>
+          h_flex().id(`pick-${r.host}-${r.path}`).px(8).h(26).items_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12)
+            .on_click((_e, cx) => this.changeLink(cx, linkArgs(`${r.host}/${r.path}`, key)))
+            .child(div().flex_1().min_w(0).truncate().child(`${r.host}/${r.path}`))))))
+      .when(Boolean(L.error), (e) => e.child(div().text_size(12).text_color(t.blocked).child(L.error)));
   }
 
   devSection(t) {
@@ -826,6 +1001,7 @@ export default class Jira extends View {
   renderDetail() {
     const t = theme();
     const d = this.detail;
+    const top = this.inPage && this.config ? [this.renderCrumbs(t, this.navState(), this.detailKey)] : [];
     const shell = (...kids) => v_flex().id("jira-detail").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).children(kids);
     const head = h_flex().flex_none().h(40).px(14).gap(8).items_center().border_b(1).border_color(t.border)
       .when(this.history.length > 0 || this.inPage, (e) => e.child(this.button("detail-back", this.history.length ? `← Retour (${this.history[this.history.length - 1].key})` : "← Liste", t, (_e, cx) => this.back(cx))))
@@ -841,7 +1017,7 @@ export default class Jira extends View {
       const msg = this.detailState === "loading" ? this.message(t, "Chargement…")
         : this.detailState === "auth" ? this.message(t, "acli n'est pas authentifié", "Lance : acli jira auth login")
         : this.message(t, "Impossible de lire le ticket", this.detailError);
-      return shell(head, ...(this.chain.length ? [this.crumbs(t)] : []), msg);
+      return shell(...top, head, ...(this.chain.length ? [this.crumbs(t)] : []), msg);
     }
     const color = d.statusCategory === "done" ? t.done : d.statusCategory === "indeterminate" ? t.working : t.idle;
     const rows = [
@@ -850,7 +1026,7 @@ export default class Jira extends View {
       ["Libellés", d.labels.length ? d.labels.join(", ") : "—"],
       ["Créé le", shortDate(d.created) || "—"], ["Mis à jour le", shortDate(d.updated) || "—"],
     ];
-    return shell(head, ...(this.chain.length ? [this.crumbs(t)] : []),
+    return shell(...top, head, ...(this.chain.length ? [this.crumbs(t)] : []),
       v_flex().id("detail-body").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(12)
         .child(h_flex().gap(10).items_start()
           .child(div().flex_1().min_w(0).text_size(16).font_semibold().child(d.summary))
@@ -867,6 +1043,7 @@ export default class Jira extends View {
               .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.summary))
               .child(div().flex_none().px(6).rounded(4).border_1().border_color(col).text_size(10).text_color(col).child(c.status));
           }))))
+        .child(this.linksSection(t))
         .child(this.devSection(t))
         .child(div().text_size(11).text_color(t.dim).child("Description"))
         .child(d.description
@@ -892,10 +1069,19 @@ export default class Jira extends View {
     // A confirmed move (the confirmation dialog is another copy of the mod) asks this view to refresh, through shared state.
     const refresh = shared("jira.refresh");
     if (refresh && refresh.id !== this.lastRefreshId && !this.overlay && Date.now() - refresh.id < 10000) { this.lastRefreshId = refresh.id; this.fetch(cx); }
+    // La navigation (sidebar, fil d'Ariane) : une valeur invalide est réécrite normalisée, puis l'état local la suit.
+    const nav = this.overlay ? null : this.navState();
+    if (nav) {
+      if (JSON.stringify(shared(NAV) ?? null) !== JSON.stringify(nav)) setShared(NAV, nav);
+      this.reconcile(nav, cx);
+    }
     if (this.detailKey) return this.renderDetail();
     const t = theme();
-    const settings = this.view === "settings";
-    const c = this.config;
+    const page = nav.view === "project" ? this.renderProjectPage(t)
+      : nav.view === "project-settings" ? this.renderProjectSettings(t, nav.key)
+      : nav.view === "settings" ? this.renderGlobalSettings(t)
+      : nav.view === "add" ? this.renderAddProject(t)
+      : this.renderHome(t);
     return v_flex().id("jira").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_mouse_down("left", (_e, cx) => { if (this.menu) { this.menu = null; cx.notify(); } })
       .on_key_down((e, cx) => {
@@ -903,16 +1089,7 @@ export default class Jira extends View {
         else if (e.key === "escape" && this.menu) { this.menu = null; cx.stop_propagation(); cx.notify(); }
       })
       .on_mouse_up("left", (_e, cx) => { if (this.drag) { this.drag = null; this.over = null; cx.notify(); } })
-      .child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child(settings ? "Jira · Réglages" : "Jira"))
-        .child(div().flex_1())
-        .when(this.status === "loading", (e) => e.child(div().text_size(11).text_color(t.dim).child("…")))
-        .when(!settings && Boolean(c.selected), (e) => e
-          .child(this.button("view-list", "Liste", t, (_e, cx) => this.setDisplay("list", cx), c.display !== "kanban"))
-          .child(this.button("view-kanban", "Kanban", t, (_e, cx) => this.setDisplay("kanban", cx), c.display === "kanban")))
-        .when(!settings && Boolean(c.selected), (e) => e.child(this.button("refresh", "Rafraîchir", t, (_e, cx) => { this.discovered = null; this.fetch(cx); })))
-        .child(this.button("gear", settings ? "Retour" : "⚙", t, (_e, cx) => { this.view = settings ? "list" : "settings"; this.menu = null; if (!settings) this.syncProjectInputs(); if (!settings && this.availableState !== "ok") this.loadProjects(cx); cx.notify(); }, settings)))
-      .when(!settings && c.projects.length > 0, (e) => e.child(this.filterBar(t)))
-      .child(settings ? this.settings(t) : this.body(t));
+      .child(this.renderCrumbs(t, nav, null))
+      .child(page);
   }
 }
