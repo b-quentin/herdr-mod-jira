@@ -6,6 +6,7 @@ import { kanbanColumns, transitionArgs, searchArgs, parseTickets, sprintNames, s
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
 import { findArgs, linkArgs, unlinkArgs, reposArgs, currentArgs, sourceLabel, openRepo, execWithFallback, callAdmiral } from "./links.js";
 import { NAV_HOME, normalizeNav, breadcrumbModel, projectList, navAfterAdd, navAfterRemove } from "./nav.js";
+import { renderSide } from "./side.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
 // Herdr lancé depuis le bureau n'a pas ~/go/bin dans son PATH : repli sur le chemin absolu d'admiral.
@@ -34,6 +35,7 @@ export default class Jira extends View {
   init(_props, cx) {
     // Opened as a dialog with { ticket }: shows that ticket's sheet and nothing else.
     const given = props();
+    if (given?.part === "sidebar") { this.sidebar = true; return; } // la sidebar de l'app : voir side.js
     if (given?.move) return this.initMove(given);
     if (given?.ticket) return this.initDetail(given, cx);
     this.config = loadConfig(localStorage);
@@ -1062,6 +1064,7 @@ export default class Jira extends View {
   }
 
   render(cx) {
+    if (this.sidebar) return renderSide(theme(), shared(NAV) ?? { view: "home" }, Array.isArray(shared(PROJECTS_SHARED)) ? shared(PROJECTS_SHARED) : [], (view) => setShared(NAV, view));
     if (this.move) return this.renderMove();
     // The dialog's expand icon asks, through shared state, for the sheet to fill this pane (a request older than 10 s is stale).
     const req = shared("jira.page");
