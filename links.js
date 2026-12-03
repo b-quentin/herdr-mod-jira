@@ -5,6 +5,8 @@ const NOT_FOUND = "admiral est introuvable : installe-le dans ~/go/bin ou ajoute
 const fail = (code, message) => ({ ok: false, error: { code, message } });
 
 export const findArgs = (key) => ["link", "find", key, "--all", "--json", "--no-input"];
+// Les dépôts liés à un ticket dans le workspace courant seulement (findArgs cherche dans tous les workspaces).
+export const findCurrentArgs = (key) => ["link", "find", key, "--json", "--no-input"];
 export const linkArgs = (repo, key) => ["repo", "link", repo, key, "--json", "--no-input"];
 export const unlinkArgs = (repo, key) => ["repo", "unlink", repo, key, "--json", "--no-input"];
 export const currentArgs = () => ["current", "--json", "--no-input"];

@@ -1,12 +1,14 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared, spaces, run } from "herdr";
+import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared, spaces, run, terminals, panes } from "herdr";
 import * as fs from "fs/promises";
 import { kanbanColumns, transitionArgs, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
 import { findArgs, linkArgs, unlinkArgs, reposArgs, currentArgs, sourceLabel, openRepo, execWithFallback, callAdmiral } from "./links.js";
 import { NAV_HOME, normalizeNav, breadcrumbModel, projectList, navAfterAdd, navAfterRemove } from "./nav.js";
 import { renderSide } from "./side.js";
+import { LaunchDialog } from "./launch-dialog.js";
+import { findSession } from "./launch.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
 // Herdr lancé depuis le bureau n'a pas ~/go/bin dans son PATH : repli sur le chemin absolu d'admiral.
@@ -36,6 +38,7 @@ export default class Jira extends View {
     // Opened as a dialog with { ticket }: shows that ticket's sheet and nothing else.
     const given = props();
     if (given?.part === "sidebar") { this.sidebar = true; return; } // la sidebar de l'app : voir side.js
+    if (given?.launch) { this.dialog = new LaunchDialog(given, { admiralExec }, cx); return; } // la fenêtre « Lancer » : voir launch-dialog.js
     if (given?.move) return this.initMove(given);
     if (given?.ticket) return this.initDetail(given, cx);
     this.config = loadConfig(localStorage);
@@ -1060,11 +1063,34 @@ export default class Jira extends View {
           .child(v_flex().children(c.body.split("\n").map((l) => div().min_h(18).child(l))))))
         .when(d.commentTotal > d.comments.length, (e) => e.child(div().text_size(12).text_color(t.muted).child(`${d.commentTotal - d.comments.length} autres commentaires sur Jira.`))),
       h_flex().flex_none().h(44).px(14).gap(8).items_center().justify_end().border_t(1).border_color(t.border)
+        .child(this.sessionButton(t, d))
         .child(this.button("detail-open", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(d.key, cx), true)));
+  }
+
+  // « Lancer » une session d'agent pour ce ticket, ou « Revenir à la session » s'il en a déjà une (label jira.ticket).
+  sessionButton(t, d) {
+    const session = findSession(terminals(), d.key);
+    if (!session) return this.button("detail-launch", "Lancer", t, () => this.openLaunch(d));
+    return this.button("detail-session", "Revenir à la session", t, () => this.backToSession(session));
+  }
+
+  openLaunch(d) {
+    const ticket = { key: d.key, summary: d.summary, type: d.type, description: d.description };
+    openOverlay({ mod: "jira", kind: "dialog", modal: true, width: 680, height: 600, props: { launch: { ticket, parent: d.parent ? { key: d.parent.key, summary: d.parent.summary } : null } } });
+  }
+
+  // Une session dans un onglet reprend le focus ; une session en arrière-plan s'ouvre par-dessus (peek).
+  backToSession(session) {
+    if (this.overlay) closeOverlay(this.overlay);
+    if (panes().some((p) => p.terminal === session.address)) {
+      run("layout.select", { stack: "apps", child: "herdr" }); // les onglets sont dans l'app Herdr, pas dans l'app Jira
+      run("pane.focus", { terminal: session.address });
+    } else run("terminal.peek", { terminal: session.address });
   }
 
   render(cx) {
     if (this.sidebar) return renderSide(theme(), shared(NAV) ?? { view: "home" }, Array.isArray(shared(PROJECTS_SHARED)) ? shared(PROJECTS_SHARED) : [], (view) => setShared(NAV, view));
+    if (this.dialog) return this.dialog.render(theme());
     if (this.move) return this.renderMove();
     // The dialog's expand icon asks, through shared state, for the sheet to fill this pane (a request older than 10 s is stale).
     const req = shared("jira.page");
