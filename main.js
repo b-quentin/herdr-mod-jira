@@ -393,15 +393,15 @@ export default class Jira extends View {
   }
 
 
-  // The list row opens the ticket's sheet in a dialog (the same mod, given the ticket as props).
-  // The repositories found under the folder go along: the dialog can't read this view's storage.
+  // The list row opens the ticket's sheet in the whole pane (no dialog): "← Liste" / "← Retour" come back.
+  // The repositories found under the folder are read first, the sheet lists them.
   async showTicket(key, cx) {
     if (this.config.reposRoot) {
       const changed = this.scan.root !== this.config.reposRoot || this.scan.repos.some((r) => r.project && !r.host); // an older scan lacks the GitLab host
       if (changed) await this.scanNow(cx); // nothing usable yet: wait for it
       else if (Date.now() - this.scan.at > SCAN_MAX_AGE) this.scanNow(cx); // the known repos do for now; a fresh scan follows
     }
-    openOverlay({ mod: "jira", kind: "dialog", width: 640, height: 520, props: { ticket: key, sprint: this.sprintSupported, repos: this.config.reposRoot ? this.scan.repos : [], rootSet: Boolean(this.config.reposRoot) } });
+    this.openPage({ ticket: key, chain: null, history: [] }, cx);
   }
 
   readSprints(project) {
