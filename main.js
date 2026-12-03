@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared, spaces, run, terminals, panes } from "herdr";
+import { exec, hc, knownAgents, theme, checking, notify, openOverlay, closeOverlay, props, home, shared, setShared, spaces, run, terminals, panes } from "herdr";
 import * as fs from "fs/promises";
 import { kanbanColumns, transitionArgs, searchArgs, parseTickets, sprintNames, statusList, mergeStatuses, typeList, mergeTypes, discoverArgs, projectsArgs, parseProjects, openArgs, detailArgs, ancestorArgs, childrenArgs, parseDetail, shortDate, classifyError, OPEN } from "./jira.js";
 import { REFS_ARGS, COMMITS_FORMAT, parseRefs, parseCommits, mergeCommits, keepKeyed, gitlabProject, mrsPath, parseMrs, expandHome, mrsSearchPath, mergeMrs, repoFlag, namespaces, groupSearchPath, groupRecentPath, onlyProjects, scanRepos, mapLimit, commitUrl } from "./dev.js";
@@ -8,7 +8,8 @@ import { findArgs, linkArgs, unlinkArgs, reposArgs, currentArgs, sourceLabel, op
 import { NAV_HOME, normalizeNav, breadcrumbModel, projectList, navAfterAdd, navAfterRemove } from "./nav.js";
 import { renderSide } from "./side.js";
 import { LaunchDialog } from "./launch-dialog.js";
-import { findSession } from "./launch.js";
+import { resumeSession } from "./launch.js";
+import { loadSessions, sessionsFor, sessionState, promptStart, sharedStorage } from "./sessions.js";
 import { loadConfig, saveConfig, addProject, removeProject, toggleStatus, toggleType, updateProject } from "./config.js";
 
 // Herdr lancé depuis le bureau n'a pas ~/go/bin dans son PATH : repli sur le chemin absolu d'admiral.
@@ -1050,6 +1051,7 @@ export default class Jira extends View {
           }))))
         .child(this.linksSection(t))
         .child(this.devSection(t))
+        .child(this.sessionsSection(t, d))
         .child(div().text_size(11).text_color(t.dim).child("Description"))
         .child(d.description
           ? v_flex().gap(0).children(d.description.split("\n").map((l) => div().min_h(18).child(l)))
@@ -1063,15 +1065,43 @@ export default class Jira extends View {
           .child(v_flex().children(c.body.split("\n").map((l) => div().min_h(18).child(l))))))
         .when(d.commentTotal > d.comments.length, (e) => e.child(div().text_size(12).text_color(t.muted).child(`${d.commentTotal - d.comments.length} autres commentaires sur Jira.`))),
       h_flex().flex_none().h(44).px(14).gap(8).items_center().justify_end().border_t(1).border_color(t.border)
-        .child(this.sessionButton(t, d))
+        .child(this.button("detail-launch", "Lancer", t, () => this.openLaunch(d)))
         .child(this.button("detail-open", "Ouvrir dans Jira", t, (_e, cx) => this.openTicket(d.key, cx), true)));
   }
 
-  // « Lancer » une session d'agent pour ce ticket, ou « Revenir à la session » s'il en a déjà une (label jira.ticket).
-  sessionButton(t, d) {
-    const session = findSession(terminals(), d.key);
-    if (!session) return this.button("detail-launch", "Lancer", t, () => this.openLaunch(d));
-    return this.button("detail-session", "Revenir à la session", t, () => this.backToSession(session));
+  // Les sessions lancées depuis ce ticket (« Lancer »), en cours ou terminées : une ligne chacune, avec « Revenir à la session » ou « Reprendre ».
+  sessionsSection(t, d) {
+    const list = sessionsFor(loadSessions(sharedStorage(shared, setShared)), d.key);
+    if (!list.length) return div();
+    const chip = (text, color) => div().flex_none().px(5).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
+    const all = terminals();
+    return v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child(`Sessions (${list.length})`))
+      .children(list.map((r) => {
+        const { state, terminal } = sessionState(r, all);
+        const live = state === "live";
+        return h_flex().gap(8).items_center().px(8).py(3).rounded(6).bg(t.raised)
+          .child(chip(live ? "en cours" : "terminée", live ? t.working : t.idle))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(shortDate(r.date)))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(promptStart(r.prompt) || r.title || r.id))
+          .child(live
+            ? this.button(`session-back-${r.id}`, "Revenir à la session", t, () => this.backToSession(terminal))
+            : r.agent === "claude" ? this.button(`session-resume-${r.id}`, "Reprendre", t, (_e, cx) => this.resume(r, cx)) : div());
+      }));
+  }
+
+  // Relance en arrière-plan une session terminée : même conversation, même dossier, même label jira.ticket.
+  resume(record, cx) {
+    cx.spawn(async (cx) => {
+      let r;
+      try {
+        const agent = (await knownAgents()).find((a) => a.key === record.agent && a.installed && a.run?.length);
+        r = agent ? await resumeSession({ hc }, record, agent) : { ok: false, error: `${record.agent} n'est pas installé.` };
+      } catch (e) {
+        r = { ok: false, error: String(e?.message ?? e) };
+      }
+      if (!r.ok) notify({ title: `Impossible de reprendre ${record.ticket}`, body: r.error, level: "error" });
+      cx.notify();
+    });
   }
 
   openLaunch(d) {

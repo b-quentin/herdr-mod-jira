@@ -1,7 +1,8 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
-import { hc, exec, closeOverlay, knownAgents } from "herdr";
-import { buildPrompt, sessionName, startSession } from "./launch.js";
+import { hc, exec, closeOverlay, knownAgents, shared, setShared } from "herdr";
+import { buildPrompt, sessionName, startSession, newConversationId } from "./launch.js";
+import { addSession, sessionRecord, sharedStorage } from "./sessions.js";
 import { currentArgs, findCurrentArgs, callAdmiral } from "./links.js";
 
 // La fenêtre de lancement d'une session d'agent depuis un ticket (`props.launch` du mod `jira`) : l'agent, le prompt modifiable,
@@ -67,18 +68,24 @@ export class LaunchDialog {
     this.state = "launching";
     this.error = "";
     cx.notify();
+    const conversation = newConversationId();
     cx.spawn(async (cx) => {
       let r;
       try {
         // Pas de setTimeout dans un mod : l'attente passe par `sleep`.
         r = await startSession(
           { hc, sleep: (ms) => exec("sleep", [String(ms / 1000)]) },
-          { name: sessionName(this.ticket.key), key: this.ticket.key, title: this.ticket.summary, cwd: this.workspace, agent, prompt },
+          { name: sessionName(this.ticket.key, conversation), key: this.ticket.key, title: this.ticket.summary, cwd: this.workspace, agent, prompt, conversation },
         );
       } catch (e) {
         r = { ok: false, error: String(e?.message ?? e) };
       }
-      if (r.ok) { closeOverlay(this.overlay); return; }
+      if (r.ok) {
+        // La session est enregistrée une fois lancée : elle restera dans la fiche du ticket après sa fermeture.
+        addSession(sharedStorage(shared, setShared), sessionRecord({ id: conversation, ticket: this.ticket.key, title: this.ticket.summary, agent: agent.key, cwd: this.workspace, prompt, now: new Date().toISOString() }));
+        closeOverlay(this.overlay);
+        return;
+      }
       this.state = "error";
       this.error = r.error;
       cx.notify();

@@ -2,7 +2,18 @@
 // Le lancement ne touche pas à git : c'est l'agent qui crée ses worktrees, d'après les consignes du prompt.
 
 // Nom du terminal pour hc : la clé en minuscules, 1 à 32 caractères parmi a-z 0-9 - _.
-export const sessionName = (key) => String(key ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 32);
+// Avec l'identifiant de conversation, 4 caractères de plus le rendent unique : un ticket a plusieurs sessions.
+export function sessionName(key, id) {
+  const base = String(key ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  if (!id) return base.slice(0, 32);
+  return `${base.slice(0, 27)}-${String(id).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 4)}`;
+}
+
+// Un UUID v4 : l'identifiant de conversation que Claude reçoit avec --session-id.
+export function newConversationId(random = Math.random) {
+  const hex = (n) => Array.from({ length: n }, () => Math.floor(random() * 16).toString(16)).join("");
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${"89ab"[Math.floor(random() * 4)]}${hex(3)}-${hex(12)}`;
+}
 
 // La session vivante d'un ticket : le terminal qui porte exactement ce label, ou null.
 export function findSession(terminals, key) {
@@ -37,23 +48,28 @@ export function buildPrompt({ ticket, parent, repos, workspace }) {
   return lines.join("\n");
 }
 
-// Comment démarrer l'agent : Claude reçoit le prompt en argument ; un autre agent démarre sans, le prompt part ensuite (`send`).
-export function agentCommand(agent, prompt) {
-  if (agent.key === "claude") return { argv: [...agent.run, prompt], send: null };
+// Comment démarrer l'agent : Claude reçoit le prompt en argument, et l'identifiant de sa conversation (--session-id) pour pouvoir
+// la reprendre ; un autre agent démarre sans, le prompt part ensuite (`send`).
+export function agentCommand(agent, prompt, conversation) {
+  if (agent.key === "claude") return { argv: [...agent.run, ...(conversation ? ["--session-id", conversation] : []), prompt], send: null };
   return { argv: [...agent.run], send: prompt };
 }
 
+// Reprendre une conversation : seul Claude sait la rouvrir (claude --resume <id>) ; sinon null.
+export const resumeCommand = (agent, conversation) => (agent?.key === "claude" && conversation ? [...agent.run, "--resume", conversation] : null);
+
 // Les arguments de `hc run` : en arrière-plan, nommé, avec le ticket en label ; chaque valeur reste un seul argument (pas de shell).
-export const runArgs = ({ name, key, title, cwd, argv }) =>
-  ["run", "--bg", "--name", name, "--label", `jira.ticket=${key}`, "--label", `jira.title=${title}`, "--cwd", cwd, "--", ...argv];
+// `session` : l'identifiant de conversation, en label (jira.session) pour retrouver le terminal de cette session.
+export const runArgs = ({ name, key, title, cwd, argv, session }) =>
+  ["run", "--bg", "--name", name, "--label", `jira.ticket=${key}`, "--label", `jira.title=${title}`, ...(session ? ["--label", `jira.session=${session}`] : []), "--cwd", cwd, "--", ...argv];
 
 const message = (r, fallback) => (r.stderr || r.stdout || fallback).trim();
 
 // Lance la session. `deps` : { hc(args) -> { code, stdout, stderr }, sleep(ms) }. Un agent autre que Claude doit annoncer un statut
 // (au plus `timeoutMs`) avant de recevoir son prompt ; sinon il est arrêté et l'échec est rapporté.
-export async function startSession(deps, { name, key, title, cwd, agent, prompt }, { timeoutMs = 30000, stepMs = 500 } = {}) {
-  const { argv, send } = agentCommand(agent, prompt);
-  const started = await deps.hc(runArgs({ name, key, title, cwd, argv }));
+export async function startSession(deps, { name, key, title, cwd, agent, prompt, conversation }, { timeoutMs = 30000, stepMs = 500 } = {}) {
+  const { argv, send } = agentCommand(agent, prompt, conversation);
+  const started = await deps.hc(runArgs({ name, key, title, cwd, argv, session: conversation }));
   if (started.code !== 0) return { ok: false, error: message(started, "hc run a échoué") };
   if (send === null) return { ok: true };
   for (let waited = 0; ; waited += stepMs) {
@@ -69,4 +85,13 @@ export async function startSession(deps, { name, key, title, cwd, agent, prompt 
   }
   const sent = await deps.hc(["send", name, send]);
   return sent.code === 0 ? { ok: true } : { ok: false, error: message(sent, "hc send a échoué") };
+}
+
+// Reprend une session terminée : même conversation, même dossier, même label jira.ticket, en arrière-plan.
+// `deps` : { hc(args) }. `agent` : l'agent installé de la session (sa commande `run`).
+export async function resumeSession(deps, record, agent) {
+  const argv = resumeCommand(agent, record.id);
+  if (!argv) return { ok: false, error: `${agent?.name ?? record.agent} ne sait pas reprendre une conversation.` };
+  const r = await deps.hc(runArgs({ name: sessionName(record.ticket, record.id), key: record.ticket, title: record.title, cwd: record.cwd, argv, session: record.id }));
+  return r.code === 0 ? { ok: true } : { ok: false, error: message(r, "hc run a échoué") };
 }
